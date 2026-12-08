@@ -38,6 +38,7 @@ os.environ["MKL_NUM_THREADS"] = str(get_container_cpu_count())
 import json
 import asyncio
 import gc
+import random
 import jieba
 import torch
 import numpy as np
@@ -48,9 +49,18 @@ import traceback
 import threading
 
 import async_logging
-from fastapi import FastAPI, Form, UploadFile, File, HTTPException
+import executor
+import task_store
+import ws_endpoint
+import ws_operations
+from fastapi import FastAPI, Form, UploadFile, File
 from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import JSONResponse
+from python_multipart import MultipartParser
+from python_multipart.multipart import parse_options_header
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from pathlib import Path
 
 from env_config import (
     StartupConfigError,
@@ -371,6 +381,11 @@ try:
     SERVER_ENV = load_server_env()
     _startup_problems: list[str] = []
     check_lockfile(_startup_problems)
+    try:
+        import websockets  # noqa: F401  只用于确认依赖在位
+    except ModuleNotFoundError:
+        # WS 入口是长期接口，缺依赖时宁可启动失败，也不留「服务起来了但 WS 不可用」。
+        _startup_problems.append("缺少 websockets 依赖，WS 入口无法提供；请执行 `uv sync --frozen`")
     _HARDWARE_RECEIPT = check_device_capability(SERVER_ENV.device, _startup_problems)
     if _startup_problems:
         raise StartupConfigError(_startup_problems)
@@ -416,6 +431,45 @@ VALID_CLOUD_HOTWORD_MODELS = [
     "qwen-audio-3.1-asr-flash-filetrans + Qwen3-ForcedAligner-0.6B",
 ]
 CLOUD_HOTWORD_SUPPORTED_LANGUAGES = {"zh", "en"}
+
+MODE_ASR = "ASR"
+MODE_ALIGN = "ASR+ForcedAligner"
+MODE_FA_ONLY = "ForcedAligner"
+MODE_CLOUD_HOTWORD = "CloudHotword"
+
+
+@dataclass(frozen=True)
+class TranscriptionForm:
+    """请求表单的原文。经 load_request 裁决后才成为 AlignmentRequest。"""
+
+    model: str
+    prompt: str = ""
+    response_format: str = "json"
+    language: str | None = None
+    temperature: float | None = None
+    top_p: float | None = None
+    n: int | None = None
+
+
+@dataclass(frozen=True)
+class AlignmentRequest:
+    """裁决通过的请求，即应用层的载荷。"""
+
+    mode: str
+    file_name: str | None
+    prompt: str
+    response_format: str
+    language: str | None
+    temperature: float | None
+    top_p: float | None
+    n: int | None
+    audio_path: str
+
+    def result_payload(self, result: dict) -> dict:
+        """把 pipeline 结果编成对外结果。纯 ASR 的 json 形态只保留 text。"""
+        if self.mode == MODE_ASR and self.response_format == "json":
+            return {"text": result.get("text", "")}
+        return result
 
 world_frozen_event = asyncio.Event()
 world_frozen_event.set() 
@@ -527,8 +581,536 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan, title="Long Audio Aligner API")
 
-@app.post("/v1/audio/transcriptions")
-async def openai_asr_endpoint(
+# =====================================================================
+# 应用层接线
+#   任务表与执行器来自 task_store.py / executor.py，两个服务各一份、逐字相同。
+#   本文件只负责把「执行什么」注入进去：任务体是 gpu_semaphore 下的 pipeline 调用，
+#   请求裁决与执行细节留在 load_request / run_alignment_task 里。
+# =====================================================================
+_TASKS = task_store.TaskStore()
+"""任务表。应用层唯一实例，进程内共享。任务状态只存在进程内存里，进程重启即丢。"""
+
+
+class InvalidRequest(ValueError):
+    """一次请求级确定性失败。携带对外错误类型与 HTTP 状态码。
+
+    裁决失败与计算区里的失败都走它：两类都是同一份请求再跑一次也不会变的结果。
+
+    `str()` 只给诊断正文，错误类型单独落在 `error_type` 上。任务体抛错前经
+    `as_task_failure` 转一次，查询端点的 error 首行因此仍是请求级错误类型，
+    与同步端点当年返回的 error.type 同名。
+    """
+
+    def __init__(
+        self,
+        message: str,
+        error_type: str,
+        status_code: int = 400,
+        reason: str = "",
+    ):
+        super().__init__(message)
+        self.error_type = error_type
+        self.status_code = status_code
+        self.reason = reason
+
+
+OOM_RETRY_BACKOFF_BASE_SECONDS = 2.0
+"""OOM 重试的退避基数。"""
+
+OOM_RETRY_BACKOFF_CAP_SECONDS = 30.0
+"""单次退避上限。撞满重试次数也只有几次，上限防的是把等待叠成分钟级。"""
+
+
+def oom_retry_backoff_seconds(attempt: int, jitter_ratio: float = 0.25) -> float:
+    """第 `attempt` 次 OOM 重试前的等待秒数：指数增长 + 抖动 + 上限。
+
+    纯函数，便于单测。`jitter_ratio` 是抖动的相对幅度：实际值落在
+    `[基础值 × (1 - ratio), 基础值 × (1 + ratio)]`，两端都不小于零。
+    """
+    base = min(OOM_RETRY_BACKOFF_CAP_SECONDS, OOM_RETRY_BACKOFF_BASE_SECONDS * (2 ** max(0, attempt)))
+    span = base * max(0.0, jitter_ratio)
+    return max(0.0, base + random.uniform(-span, span))
+
+
+def as_task_failure(error: "InvalidRequest") -> Exception:
+    """把请求级失败转成执行器能落进任务表的异常。
+
+    执行器读两个属性：`error_code`（可判定的失败类型）与消息（人读原因）。
+    这里把 `error.error_type` 挂成 `error_code` 属性 —— 不再按类型名造一个
+    同名类去骗 `type(error).__name__`，那条路改个文案就断。
+    """
+    failure = ValueError(str(error))
+    failure.error_code = error.error_type  # type: ignore[attr-defined]
+    return failure
+
+
+def _log_task_failure(task_id: str, error: BaseException) -> None:
+    """执行体抛错时的日志。原因已由执行器写进任务表的 error，这里补定位信息。"""
+    log_error(
+        f"任务失败 | {type(error).__name__}: {error}",
+        req_id=task_id,
+    )
+
+
+async def run_alignment_task(task_id: str, request: AlignmentRequest) -> str:
+    """任务体：等待计算区放行、取得 gpu_semaphore、调用 pipeline，返回响应体。
+
+    响应体按 request 编好（纯 ASR 的 json 形态只保留 text），执行器原样存进结果，
+    查询端点与提交端点都直接用它。
+
+    req_id 仍是队列位置标识，与对外任务号并行使用。任务号同时作为日志的定位标识，
+    便于按任务号把一次提交的入口行、计算行与失败行串起来。
+    """
+    req_id = str(uuid.uuid4())[:8]
+    registered_at = register(req_id, request.file_name, request.mode)
+
+    def log_line(message: str, level: str = "info") -> None:
+        writer = {"info": log_info, "warn": log_warn, "error": log_error}[level]
+        writer(message, req_id=req_id)
+
+    log_line(
+        f"📥 接收请求 | 模式: {request.mode} | 文件: {request.file_name or '(未命名)'} | "
+        f"任务号: {task_id} | 排在 {_count_earlier_requests(req_id)} 个之后 | {task_queue_snapshot()}"
+    )
+
+    try:
+        result = await _align_with_retries(req_id, request, log_line, registered_at)
+        return json.dumps(request.result_payload(result), ensure_ascii=False)
+    except InvalidRequest as error:
+        # 直接抛 InvalidRequest，执行器会把首行写成 "InvalidRequest"，
+        # 盖掉请求级错误类型。转成类名即错误类型的异常再抛。
+        raise as_task_failure(error) from error
+    finally:
+        _log_if_still_waiting(req_id, request.file_name)
+        unregister(req_id)
+        # 临时文件的生命周期跟着任务走：任务到终态（成功或失败）即删。
+        # 放在任务体里而非端点里，因为提交端点已经返回，轮不到它收尾。
+        if os.path.exists(request.audio_path):
+            os.remove(request.audio_path)
+
+
+async def _align_with_retries(
+    req_id: str, request: AlignmentRequest, log_line, enqueued_at: float
+) -> dict:
+    global active_gpu_requests
+    max_retries = 3
+    for attempt in range(max_retries):
+        await world_frozen_event.wait()
+        started_at = None
+        try:
+            async with gpu_semaphore:
+                started_at = mark_running(req_id)
+                assert started_at is not None, "请求已登记，mark_running 必须返回时刻"
+                log_line(
+                    f"▶️ 开始计算 | 模式: {request.mode} | 排队 {_fmt_dur(started_at - enqueued_at)} | "
+                    f"排在 {_count_earlier_requests(req_id)} 个之后 | 尝试 {attempt + 1}/{max_retries} | "
+                    f"{task_queue_snapshot()}"
+                )
+
+                async with gpu_state_lock:
+                    active_gpu_requests += 1
+                try:
+                    result = await _run_pipeline(request, req_id)
+                finally:
+                    async with gpu_state_lock:
+                        active_gpu_requests -= 1
+
+                done_at = mark_done(req_id) or _time.time()
+                log_line(
+                    f"✅ 计算完成 | 模式: {request.mode} | 排队 {_fmt_dur(started_at - enqueued_at)} | "
+                    f"计算 {_fmt_dur(done_at - started_at)} | 总计 {_fmt_dur(done_at - enqueued_at)}"
+                )
+                return result
+
+        except AlignmentThresholdError as e:
+            mark_failed(req_id)
+            log_line(
+                f"⚠️ 对齐匹配熔断（首尾 chunk 对齐失败） | "
+                f"{_failure_elapsed(enqueued_at, started_at)}",
+                "warn",
+            )
+            log_line(str(e), "warn")
+            raise InvalidRequest(
+                with_chapter_identity(str(e), request.file_name), "alignment_threshold_error"
+            ) from e
+
+        except FaTimestampError as e:
+            mark_failed(req_id)
+            first_line = str(e).split("\n", 1)[0]
+            log_line(
+                f"⚠️ FA 对齐失败（时间戳校验未通过） | "
+                f"{_failure_elapsed(enqueued_at, started_at)} | {first_line}",
+                "error",
+            )
+            raise InvalidRequest(
+                with_chapter_identity(str(e), request.file_name), "fa_timestamp_error"
+            ) from e
+
+        except Exception as e:
+            is_oom = False
+            try:
+                if isinstance(e, torch.cuda.OutOfMemoryError):
+                    is_oom = True
+            except AttributeError:
+                pass
+            if "out of memory" in str(e).lower():
+                is_oom = True
+
+            if is_oom and attempt < max_retries - 1:
+                mark_failed(req_id)
+                reset_for_retry(req_id)
+                enqueued_at = _time.time()
+                log_line(
+                    f"拦截 OOM 发生 | 当前请求转入挂起重试状态 ({attempt + 1}/{max_retries}) | "
+                    f"{_failure_elapsed(enqueued_at, started_at)} | {task_queue_snapshot()}",
+                    "warn",
+                )
+                del e
+                asyncio.create_task(trigger_frozen_world())
+                # 退避带抖动与上限：固定 2 秒会让所有撞 OOM 的请求在同一刻重新进入，
+                # 冻结点一放开就一起再撞一次。抖动避免同步，上限避免退避越滚越长。
+                await asyncio.sleep(oom_retry_backoff_seconds(attempt))
+                continue
+
+            mark_failed(req_id)
+            if is_oom:
+                log_line(
+                    f"严重错误 | GPU OOM 彻底耗尽 | {_failure_elapsed(enqueued_at, started_at)}",
+                    "error",
+                )
+                raise InvalidRequest("GPU 资源耗尽。", "server_error", 500) from e
+
+            if isinstance(e, AudioDefectError):
+                # 音频缺陷裁决的是这份音频，不是请求参数。调用方据此作废本章产物并重生成音频。
+                first_line = str(e).split("\n", 1)[0]
+                log_line(
+                    f"请求被前置校验拒绝（音频缺陷） | {request.file_name or '(未命名)'} | "
+                    f"reason={e.reason} | {_failure_elapsed(enqueued_at, started_at)} | {first_line}",
+                    "error",
+                )
+                raise InvalidRequest(str(e), "audio_defect", reason=e.reason) from e
+
+            if isinstance(e, ValueError):
+                first_line = str(e).split("\n", 1)[0]
+                log_line(
+                    f"请求被前置校验拒绝 | {request.file_name or '(未命名)'} | "
+                    f"{type(e).__name__}: {first_line} | {_failure_elapsed(enqueued_at, started_at)}",
+                    "error",
+                )
+                raise InvalidRequest(
+                    with_chapter_identity(str(e), request.file_name), "invalid_request_error"
+                ) from e
+
+            log_line(
+                f"运行时发生未捕获异常 | {_failure_elapsed(enqueued_at, started_at)} | "
+                f"{type(e).__name__}: {e}",
+                "error",
+            )
+            log_block(["堆栈"] + traceback.format_exc().rstrip().split("\n"), req_id=req_id, level="ERROR")
+            raise InvalidRequest(str(e), "server_error", 500) from e
+
+    raise AssertionError("重试循环必须以返回或抛错结束")
+
+
+async def _run_pipeline(request: AlignmentRequest, req_id: str) -> dict:
+    """按模式调用 pipeline，返回结果。各模式的区别只在调用哪个方法。"""
+    if request.mode == MODE_CLOUD_HOTWORD:
+        return await run_in_threadpool(
+            cloud_pipeline_instance.process_audio,
+            audio_path=request.audio_path,
+            reference_text=request.prompt,
+            language_code=request.language,
+            req_id=req_id,
+        )
+    if request.mode == MODE_ALIGN:
+        return await run_in_threadpool(
+            pipeline_instance.process_audio,
+            audio_path=request.audio_path,
+            reference_text=request.prompt,
+            language_code=request.language,
+            req_id=req_id,
+        )
+    if request.mode == MODE_FA_ONLY:
+        return await run_in_threadpool(
+            pipeline_instance.process_audio_fa_only,
+            audio_path=request.audio_path,
+            reference_text=request.prompt,
+            language_code=request.language,
+            req_id=req_id,
+        )
+
+    sampling_params = build_sampling_params(
+        pipeline_instance.asr_model,
+        temperature=request.temperature,
+        top_p=request.top_p,
+        n=request.n,
+    )
+    if sampling_params is not None:
+        log_info(
+            f"🎛️ 采样参数 | temperature={sampling_params.temperature}, "
+            f"top_p={sampling_params.top_p}, n={sampling_params.n}",
+            req_id=req_id,
+        )
+    return await run_in_threadpool(
+        pipeline_instance.process_audio_asr_only,
+        audio_path=request.audio_path,
+        language_code=request.language,
+        req_id=req_id,
+        sampling_params=sampling_params,
+    )
+
+
+def _rejection_response(error: InvalidRequest, file_name: str | None):
+    """把裁决失败编成响应。错误到响应的映射只在这里出现一次。"""
+    if error.error_type == "audio_defect":
+        return JSONResponse(
+            status_code=error.status_code,
+            content=audio_defect_error_detail(str(error), file_name, error.reason),
+        )
+    if error.error_type == "server_error":
+        return JSONResponse(
+            status_code=error.status_code,
+            content={"error": {"message": str(error), "type": "server_error"}},
+        )
+    return JSONResponse(
+        status_code=error.status_code,
+        content={
+            "error": {
+                "message": str(error),
+                "type": error.error_type,
+                "file": file_name or "(未命名)",
+            }
+        },
+    )
+
+
+def load_request(
+    audio: bytes,
+    file_name: str | None,
+    form: "TranscriptionForm",
+) -> AlignmentRequest:
+    """裁决请求并落临时文件，返回可交给执行器的载荷。
+
+    非法请求在这里就抛 InvalidRequest，任务不会进入任务表；
+    合法的请求返回时音频已经落盘，临时文件的生命周期跟着任务走。
+    """
+    model = form.model
+    is_alignment_mode = model in VALID_ALIGNMENT_MODELS
+    is_fa_only_mode = model in VALID_FA_ONLY_MODELS
+    is_cloud_hotword_mode = model in VALID_CLOUD_HOTWORD_MODELS
+
+    if is_cloud_hotword_mode:
+        mode = MODE_CLOUD_HOTWORD
+    elif is_alignment_mode:
+        mode = MODE_ALIGN
+    elif is_fa_only_mode:
+        mode = MODE_FA_ONLY
+    else:
+        mode = MODE_ASR
+
+    valid_models = (
+        VALID_ALIGNMENT_MODELS
+        + VALID_FA_ONLY_MODELS
+        + VALID_ASR_MODELS
+        + VALID_CLOUD_HOTWORD_MODELS
+    )
+    if model not in valid_models:
+        raise InvalidRequest(f"Bad Request: Unsupported model '{model}'.", "invalid_request_error")
+
+    prompt = normalize_multipart_line_endings(form.prompt)
+    if is_cloud_hotword_mode:
+        try:
+            resolve_cloud_language(form.language)
+        except ValueError as error:
+            raise InvalidRequest(str(error), "invalid_request_error") from error
+
+    if mode != MODE_ASR:
+        if not prompt or not prompt.strip():
+            raise InvalidRequest("The 'prompt' parameter is required.", "invalid_request_error")
+        if form.response_format != "verbose_json":
+            raise InvalidRequest(
+                "Only 'verbose_json' response_format is supported.", "invalid_request_error"
+            )
+        if form.temperature is not None or form.top_p is not None or form.n is not None:
+            raise InvalidRequest(
+                "Sampling params (temperature/top_p/n) are only valid in ASR mode.",
+                "invalid_request_error",
+            )
+
+    if form.temperature is not None and not (0.0 <= form.temperature <= 2.0):
+        raise InvalidRequest("temperature must be in [0, 2].", "invalid_request_error")
+    if form.top_p is not None and not (0.0 < form.top_p <= 1.0):
+        raise InvalidRequest("top_p must be in (0, 1].", "invalid_request_error")
+    if form.n is not None and not (1 <= form.n <= 10):
+        raise InvalidRequest("n must be in [1, 10].", "invalid_request_error")
+
+    suffix = os.path.splitext(file_name)[1] if file_name else ".wav"
+    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+        tmp.write(audio)
+        audio_path = tmp.name
+
+    return AlignmentRequest(
+        mode=mode,
+        file_name=file_name,
+        prompt=prompt,
+        response_format=form.response_format,
+        language=form.language,
+        temperature=form.temperature,
+        top_p=form.top_p,
+        n=form.n,
+        audio_path=audio_path,
+    )
+
+
+def _optional_number(fields: dict[str, str], name: str, convert):
+    """表单里的数字字段。缺省或空串视为未给；给了解析不了即按请求非法拒绝。"""
+    raw = fields.get(name)
+    if raw is None or raw == "":
+        return None
+    try:
+        return convert(raw)
+    except ValueError as error:
+        raise InvalidRequest(f"'{name}' must be a number.", "invalid_request_error") from error
+
+
+def _parse_multipart_form(content_type: str, body: bytes) -> tuple[dict[str, str], bytes | None, str | None]:
+    """用 `python-multipart` 把 WS 提交体解成短字段与一个文件。
+
+    只收名为 `file` 的文件部分；其余部分都按短字段收。返回
+    `(fields, audio, file_name)`，没有文件时 `audio` 是 `None`。
+    """
+    media_type, parameters = parse_options_header(content_type)
+    boundary = parameters.get(b"boundary")
+    if media_type != b"multipart/form-data" or not boundary:
+        raise InvalidRequest("WS 提交的 Content-Type 缺少 multipart boundary。", "invalid_request_error")
+
+    fields: dict[str, str] = {}
+    audio: bytes | None = None
+    file_name: str | None = None
+
+    header_name = bytearray()
+    header_value = bytearray()
+    part_headers: dict[bytes, bytes] = {}
+    part_name = ""
+    part_file_name: str | None = None
+    part_data = bytearray()
+
+    def on_part_begin() -> None:
+        nonlocal part_headers, part_name, part_file_name, part_data
+        part_headers = {}
+        part_name = ""
+        part_file_name = None
+        part_data = bytearray()
+        header_name.clear()
+        header_value.clear()
+
+    def on_header_field(data: bytes, start: int, end: int) -> None:
+        header_name.extend(data[start:end])
+
+    def on_header_value(data: bytes, start: int, end: int) -> None:
+        header_value.extend(data[start:end])
+
+    def on_header_end() -> None:
+        part_headers[bytes(header_name).lower()] = bytes(header_value)
+        header_name.clear()
+        header_value.clear()
+
+    def on_headers_finished() -> None:
+        nonlocal part_name, part_file_name
+        disposition, options = parse_options_header(part_headers.get(b"content-disposition"))
+        if disposition != b"form-data":
+            raise InvalidRequest("multipart 部分的 Content-Disposition 不是 form-data。", "invalid_request_error")
+        name = options.get(b"name")
+        if name is None:
+            raise InvalidRequest("multipart 部分缺少 name。", "invalid_request_error")
+        part_name = name.decode("utf-8")
+        filename = options.get(b"filename")
+        part_file_name = filename.decode("utf-8") if filename is not None else None
+
+    def on_part_data(data: bytes, start: int, end: int) -> None:
+        part_data.extend(data[start:end])
+
+    def on_part_end() -> None:
+        nonlocal audio, file_name
+        if part_file_name is None:
+            fields[part_name] = part_data.decode("utf-8")
+            return
+        if part_name != "file":
+            return
+        if audio is not None:
+            raise InvalidRequest("multipart 里只能有一个 file 部分。", "invalid_request_error")
+        audio = bytes(part_data)
+        file_name = part_file_name
+
+    parser = MultipartParser(boundary, callbacks={
+        "on_part_begin": on_part_begin,
+        "on_header_field": on_header_field,
+        "on_header_value": on_header_value,
+        "on_header_end": on_header_end,
+        "on_headers_finished": on_headers_finished,
+        "on_part_data": on_part_data,
+        "on_part_end": on_part_end,
+    })
+    parser.write(body)
+    parser.finalize()
+    return fields, audio, file_name
+
+
+def _multipart_submit(content_type: str, body: bytes) -> AlignmentRequest:
+    """WS 提交的 multipart 体 → 与 HTTP 端点同一条请求裁决。
+
+    字段还原成 `TranscriptionForm`，音频与文件名交给 `load_request`。故 WS 与 HTTP
+    共用校验、临时文件与错误类型，不各写一套。
+    """
+    fields, audio, file_name = _parse_multipart_form(content_type, body)
+    if "model" not in fields:
+        raise InvalidRequest("The 'model' parameter is required.", "invalid_request_error")
+    if audio is None:
+        raise InvalidRequest("The 'file' parameter is required.", "invalid_request_error")
+    return load_request(
+        audio,
+        file_name,
+        TranscriptionForm(
+            model=fields["model"],
+            prompt=fields.get("prompt", ""),
+            response_format=fields.get("response_format", "json"),
+            language=fields.get("language"),
+            temperature=_optional_number(fields, "temperature", float),
+            top_p=_optional_number(fields, "top_p", float),
+            n=_optional_number(fields, "n", int),
+        ),
+    )
+
+
+_TASKS_EXECUTOR = executor.Executor(_TASKS, run_alignment_task, on_failure=_log_task_failure)
+"""应用层执行器。两个服务只在注入的任务体上不同。"""
+
+
+def _ws_download_chunks(path: Path):
+    """WS 下载：本服务没有可下载的产物，一律拒绝。
+
+    本服务的结果是文本，随 `query` 直接返回；上传的音频是 `NamedTemporaryFile`，
+    任务结束即删，没有稳定的产物目录。
+
+    早先这里按调用方给的路径直读文件，等于给公网入口开了一个任意文件读取 ——
+    传 `/etc/passwd` 就跨出了服务边界。操作键保留（两个服务的操作集同形），
+    实现一律抛错：没有合法路径可给的入口，就不该能读任何路径。
+    """
+    raise ValueError("本服务没有可下载的产物，结果随查询返回")
+
+
+WS_OPERATIONS = ws_operations.build_operations(_TASKS_EXECUTOR, _ws_download_chunks, _multipart_submit)
+"""WS 操作集。与 HTTP 端点共用同一个应用层执行器，不另写业务。"""
+
+WS_ENDPOINT = ws_endpoint.WsEndpoint(WS_OPERATIONS)
+"""WS 入口。挂在同一个应用上，跟随 HTTP 的 host 与 port。"""
+
+app.router.add_websocket_route(ws_endpoint.PATH, WS_ENDPOINT.handle)
+
+
+@app.post("/v1/audio/async/speech")
+async def submit_alignment_task(
+    task_id: str,
     file: UploadFile = File(..., description="要处理的音频文件"),
     model: str = Form(..., description="必须指定合法的 ASR、ASR+ForcedAligner 或 ForcedAligner 模型名称"),
     prompt: str = Form(default="", description="对齐模式(FA)必填，纯ASR模式选填/忽略"),
@@ -538,266 +1120,49 @@ async def openai_asr_endpoint(
     top_p: float = Form(default=None, description="top-p 采样（可选；仅纯ASR模式生效）"),
     n: int = Form(default=None, description="一次返回 n 条候选（可选；仅纯ASR模式生效）"),
 ):
-    global active_gpu_requests
-    
-    req_id = str(uuid.uuid4())[:8]
-    # multipart 的字段值会被调用方（Node FormData 实测如此）编码成 CRLF。参考文本是
-    # 「调用方原文的逐字副本」，必须在入口还原成 LF，否则每行多一个字符，词级时间戳
-    # 与 chunk 下标都会与调用方持有的原文错位。
-    prompt = normalize_multipart_line_endings(prompt)
-    is_alignment_mode = (model in VALID_ALIGNMENT_MODELS)
-    is_fa_only_mode = (model in VALID_FA_ONLY_MODELS)
-    is_cloud_hotword_mode = (model in VALID_CLOUD_HOTWORD_MODELS)
-    if is_cloud_hotword_mode:
-        mode_str = "CloudHotword"
-    elif is_alignment_mode:
-        mode_str = "ASR+ForcedAligner"
-    elif is_fa_only_mode:
-        mode_str = "ForcedAligner"
-    else:
-        mode_str = "ASR"
-    
-    enqueued_at = register(req_id, file.filename or "(未命名)", mode_str)
-    # 只统计更早入队的请求：运行中和更早的等待中都算，口径与下一行的「排队」一致。
-    ahead = _count_earlier_requests(req_id)
-    log_info(
-        f"📥 接收请求 | 模式: {mode_str} | 文件: {file.filename or '(未命名)'} | "
-        f"排在 {ahead} 个之后 | {task_queue_snapshot()}",
-        req_id=req_id,
-    )
+    """提交端点：落临时文件、建任务、立刻返回任务号，不等模型。
 
-    tmp_path = None
-    try:
-        valid_models = (
-            VALID_ALIGNMENT_MODELS
-            + VALID_FA_ONLY_MODELS
-            + VALID_ASR_MODELS
-            + VALID_CLOUD_HOTWORD_MODELS
+    端点只做三件事：解请求、调应用层、编响应。业务分支在 load_request 与任务体里。
+    非法请求在进任务表之前就被拒，返回 400 与错误类型，调用方不必再轮询。
+    """
+    final_task_id = (task_id or "").strip()
+    if not final_task_id:
+        return JSONResponse(
+            status_code=400,
+            content={"error": {"message": "task_id is required and must be non-empty", "type": "invalid_request_error"}},
         )
-        if model not in valid_models:
-            _log_rejected(req_id, "Unsupported model", file.filename)
-            raise HTTPException(status_code=400, detail={"error": {"message": f"Bad Request: Unsupported model '{model}'.", "type": "invalid_request_error"}})
 
-        if is_cloud_hotword_mode:
-            try:
-                resolve_cloud_language(language)
-            except ValueError as lang_err:
-                _log_rejected(req_id, "Unsupported language", file.filename)
-                raise HTTPException(status_code=400, detail={"error": {"message": str(lang_err), "type": "invalid_request_error"}})
+    audio = await file.read()
+    try:
+        request = load_request(
+            audio,
+            file.filename,
+            TranscriptionForm(
+                model=model,
+                prompt=prompt,
+                response_format=response_format,
+                language=language,
+                temperature=temperature,
+                top_p=top_p,
+                n=n,
+            ),
+        )
+    except InvalidRequest as error:
+        return _rejection_response(error, file.filename)
 
-        if is_alignment_mode or is_fa_only_mode or is_cloud_hotword_mode:
-            if not prompt or not prompt.strip():
-                _log_rejected(req_id, "prompt 为空", file.filename)
-                raise HTTPException(status_code=400, detail={"error": {"message": "The 'prompt' parameter is required.", "type": "invalid_request_error"}})
-            if response_format != "verbose_json":
-                _log_rejected(req_id, f"response_format={response_format}", file.filename)
-                raise HTTPException(status_code=400, detail={"error": {"message": "Only 'verbose_json' response_format is supported.", "type": "invalid_request_error"}})
-            if temperature is not None or top_p is not None or n is not None:
-                _log_rejected(req_id, "对齐模式不接受采样参数", file.filename)
-                raise HTTPException(status_code=400, detail={"error": {"message": "Sampling params (temperature/top_p/n) are only valid in ASR mode.", "type": "invalid_request_error"}})
+    record = await _TASKS_EXECUTOR.submit(final_task_id, request)
+    return {"task_id": record.task_id, "status": record.status}
 
-        if temperature is not None and not (0.0 <= temperature <= 2.0):
-            _log_rejected(req_id, f"temperature={temperature}", file.filename)
-            raise HTTPException(status_code=400, detail={"error": {"message": "temperature must be in [0, 2].", "type": "invalid_request_error"}})
-        if top_p is not None and not (0.0 < top_p <= 1.0):
-            _log_rejected(req_id, f"top_p={top_p}", file.filename)
-            raise HTTPException(status_code=400, detail={"error": {"message": "top_p must be in (0, 1].", "type": "invalid_request_error"}})
-        if n is not None and not (1 <= n <= 10):
-            _log_rejected(req_id, f"n={n}", file.filename)
-            raise HTTPException(status_code=400, detail={"error": {"message": "n must be in [1, 10].", "type": "invalid_request_error"}})
 
-        suffix = os.path.splitext(file.filename)[1] if file.filename else ".wav"
-        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-            content = await file.read()
-            tmp.write(content)
-            tmp_path = tmp.name
+@app.get("/v1/audio/async/status/{task_id}")
+def check_alignment_status(task_id: str):
+    """查询端点：按任务号返回状态与结果。
 
-        try:
-            max_retries = 3
-            for attempt in range(max_retries):
-                await world_frozen_event.wait()
-                try:
-                    async with gpu_semaphore:
-                        # 排队时长取 mark_running 的返回值，不再回查注册表。重试轮次的
-                        # 排队从 reset_for_retry 刷新的 enqueue_at 起算，故每轮重新取。
-                        started_at = mark_running(req_id)
-                        assert started_at is not None, "请求已登记，mark_running 必须返回时刻"
-                        log_info(
-                            f"▶️ 开始计算 | 模式: {mode_str} | 排队 {_fmt_dur(started_at - enqueued_at)} | "
-                            f"排在 {_count_earlier_requests(req_id)} 个之后 | 尝试 {attempt + 1}/{max_retries} | "
-                            f"{task_queue_snapshot()}",
-                            req_id=req_id,
-                        )
+    success 时 result 是任务体编好的 JSON 文本；failed 时 error 首行是错误类型。
+    未知任务号按 failed 回报，result 写明 Task not found。
+    """
+    return _TASKS.query(task_id).as_mapping()
 
-                        async with gpu_state_lock: active_gpu_requests += 1
-                            
-                        try:
-                            if is_cloud_hotword_mode:
-                                result = await run_in_threadpool(
-                                    cloud_pipeline_instance.process_audio, audio_path=tmp_path, reference_text=prompt, language_code=language, req_id=req_id
-                                )
-                            elif is_alignment_mode:
-                                result = await run_in_threadpool(
-                                    pipeline_instance.process_audio, audio_path=tmp_path, reference_text=prompt, language_code=language, req_id=req_id
-                                )
-                            elif is_fa_only_mode:
-                                result = await run_in_threadpool(
-                                    pipeline_instance.process_audio_fa_only,
-                                    audio_path=tmp_path,
-                                    reference_text=prompt,
-                                    language_code=language,
-                                    req_id=req_id,
-                                )
-                            else:
-                                sampling_params = build_sampling_params(
-                                    pipeline_instance.asr_model,
-                                    temperature=temperature,
-                                    top_p=top_p,
-                                    n=n,
-                                )
-                                if sampling_params is not None:
-                                    log_info(
-                                        f"🎛️ 采样参数 | temperature={sampling_params.temperature}, top_p={sampling_params.top_p}, n={sampling_params.n}",
-                                        req_id=req_id,
-                                    )
-                                result = await run_in_threadpool(
-                                    pipeline_instance.process_audio_asr_only,
-                                    audio_path=tmp_path,
-                                    language_code=language,
-                                    req_id=req_id,
-                                    sampling_params=sampling_params,
-                                )
-                                
-                            done_at = mark_done(req_id) or _time.time()
-                            log_info(
-                                f"✅ 计算完成 | 模式: {mode_str} | 排队 {_fmt_dur(started_at - enqueued_at)} | "
-                                f"计算 {_fmt_dur(done_at - started_at)} | 总计 {_fmt_dur(done_at - enqueued_at)}",
-                                req_id=req_id,
-                            )
-                            
-                            if not is_alignment_mode and not is_fa_only_mode and not is_cloud_hotword_mode and response_format == "json":
-                                return {"text": result.get("text", "")}
-                            return result
-                        finally:
-                            async with gpu_state_lock: active_gpu_requests -= 1
-                                
-                except AlignmentThresholdError as e:
-                    # 首尾对齐失败：打印诊断 + 透传详细报错给前端
-                    mark_failed(req_id)
-                    log_warn(
-                        f"⚠️ 对齐匹配熔断（首尾 chunk 对齐失败） | {_failure_elapsed(enqueued_at, started_at)}",
-                        req_id=req_id,
-                    )
-                    log_warn(str(e), req_id=req_id)
-                    raise HTTPException(status_code=400, detail={
-                        "error": {
-                            "message": with_chapter_identity(str(e), file.filename),
-                            "type": "alignment_threshold_error",
-                            "file": file.filename or "(未命名)",
-                        }
-                    })
-
-                except FaTimestampError as e:
-                    # 运行期 FA 对齐失败（时间戳校验未通过）：不是请求参数问题，
-                    # 但同一输入确定性复现，重试无意义，故返回 400 并给专属 type。
-                    # 与 AlignmentThresholdError 同处置，不再走通用 ValueError 分支
-                    # 被误标成「前置校验」。
-                    mark_failed(req_id)
-                    first_line = str(e).split("\n", 1)[0]
-                    log_error(
-                        f"⚠️ FA 对齐失败（时间戳校验未通过） | {_failure_elapsed(enqueued_at, started_at)} | {first_line}",
-                        req_id=req_id,
-                    )
-                    raise HTTPException(status_code=400, detail={
-                        "error": {
-                            "message": with_chapter_identity(str(e), file.filename),
-                            "type": "fa_timestamp_error",
-                            "file": file.filename or "(未命名)",
-                        }
-                    })
-
-                except Exception as e:
-                    is_oom = False
-                    try:
-                        if isinstance(e, torch.cuda.OutOfMemoryError): is_oom = True
-                    except AttributeError: pass
-                    if "out of memory" in str(e).lower(): is_oom = True
-
-                    if is_oom:
-                        if attempt == max_retries - 1:
-                            mark_failed(req_id)
-                            log_error(
-                                f"严重错误 | GPU OOM 彻底耗尽 | {_failure_elapsed(enqueued_at, started_at)}",
-                                req_id=req_id,
-                            )
-                            raise HTTPException(status_code=500, detail={"error": {"message": "GPU 资源耗尽。", "type": "server_error"}})
-
-                        mark_failed(req_id)
-                        reset_for_retry(req_id)
-                        enqueued_at = _time.time()
-                        log_warn(
-                            f"拦截 OOM 发生 | 当前请求转入挂起重试状态 ({attempt + 1}/{max_retries}) | "
-                            f"{_failure_elapsed(enqueued_at, started_at)} | {task_queue_snapshot()}",
-                            req_id=req_id,
-                        )
-                        del e
-                        asyncio.create_task(trigger_frozen_world())
-                        await asyncio.sleep(2)
-                    else:
-                        mark_failed(req_id)
-                        if isinstance(e, AudioDefectError):
-                            # 音频缺陷：裁决的是这份音频（覆盖率不足等），不是请求参数。
-                            # 必须与普通 400 分开类型 —— 调用方据此作废本章产物并重生成音频；
-                            # 混进 invalid_request_error 会被当成参数问题直接记失败，
-                            # 回退重跑额度永远用不上（2026-10-28 第 34 章）。
-                            first_line = str(e).split("\n", 1)[0]
-                            log_error(
-                                f"请求被前置校验拒绝（音频缺陷） | {file.filename or '(未命名)'} | "
-                                f"reason={e.reason} | {_failure_elapsed(enqueued_at, started_at)} | {first_line}",
-                                req_id=req_id,
-                            )
-                            raise HTTPException(status_code=400, detail=audio_defect_error_detail(
-                                str(e), file.filename, e.reason,
-                            ))
-                        if isinstance(e, ValueError):
-                            # ValueError 一律是业务前置条件不满足（覆盖率校验、热词不足等），
-                            # 属可预期的 400，打堆栈只会让人误判为代码 bug；
-                            # 详细诊断已由抛错处 log_block 过，这里只补一行落点指引。
-                            first_line = str(e).split("\n", 1)[0]
-                            log_error(
-                                f"请求被前置校验拒绝 | {file.filename or '(未命名)'} | {type(e).__name__}: {first_line} | "
-                                f"{_failure_elapsed(enqueued_at, started_at)}",
-                                req_id=req_id,
-                            )
-                            raise HTTPException(status_code=400, detail={
-                                "error": {
-                                    "message": with_chapter_identity(str(e), file.filename),
-                                    "type": "invalid_request_error",
-                                    "file": file.filename or "(未命名)",
-                                }
-                            })
-
-                        # 其他是真正的代码层面 Bug。堆栈必须和这一行走同一条落盘通道，
-                        # 否则文件里只有一行「下方为代码堆栈」，堆栈却散在 stderr。
-                        log_error(
-                            f"运行时发生未捕获异常 | {_failure_elapsed(enqueued_at, started_at)} | {type(e).__name__}: {e}",
-                            req_id=req_id,
-                        )
-                        log_block(
-                            ["堆栈"] + traceback.format_exc().rstrip().split("\n"),
-                            req_id=req_id, level="ERROR",
-                        )
-
-                        raise HTTPException(status_code=500, detail={"error": {"message": str(e), "type": "server_error"}})
-        finally:
-            if tmp_path and os.path.exists(tmp_path):
-                os.remove(tmp_path)
-    finally:
-        # 排队阶段就抛错（读文件失败、临时文件建不出来）的请求不会进上面那个
-        # try/except，缺了这一行日志就彻底没有痕迹。
-        _log_if_still_waiting(req_id, file.filename)
-        # 无论成功/失败/校验未通过，最终出队
-        unregister(req_id)
 
 if __name__ == "__main__":
     boot("进入 uvicorn.run | 模型加载完成后，`Uvicorn running on ...` 一行即真正启动")
@@ -805,4 +1170,14 @@ if __name__ == "__main__":
     # Application startup complete / Uvicorn running on）——只有它能在端口 bind 成功后才打印，
     # 是"服务可接收请求"的唯一权威标记。warning 会把这几行连同启动期一起吞掉，表现为进程无反应。
     # 请求级日志仍由本文件的结构化日志承担，故关掉 uvicorn 的 access log。
-    uvicorn.run(app, host=SERVER_ENV.host, port=SERVER_ENV.port, log_level="info", access_log=False)
+    # ws_max_size=None：帧大小不设上限，与网络层「体是任意字节」的约定一致。
+    # ws_ping_interval=None：服务端不主动心跳，心跳由客户端发起。
+    uvicorn.run(
+        app,
+        host=SERVER_ENV.host,
+        port=SERVER_ENV.port,
+        log_level="info",
+        access_log=False,
+        ws_max_size=None,
+        ws_ping_interval=None,
+    )

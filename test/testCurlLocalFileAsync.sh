@@ -5,7 +5,8 @@ set -e
 # ==========================================
 # 1. 变量配置（完全基于你的真实环境）
 # ==========================================
-API_URL="http://127.0.0.1:6008/v1/audio/transcriptions"
+SUBMIT_URL="http://127.0.0.1:6008/v1/audio/async/speech"
+STATUS_URL="http://127.0.0.1:6008/v1/audio/async/status"
 AUDIO_FILE="./testAudio.wav"
 MODEL="Qwen/Qwen3-ASR-0.6B + Qwen/Qwen3-ForcedAligner-0.6B"
 
@@ -31,7 +32,7 @@ STATS_LOG=$(mktemp)
 # 3. 发送并发 API 请求 (直接后台运行)
 # ==========================================
 echo "🚀 正在向本地 Server 发起【并发压测】..."
-echo "  -> 目标地址: $API_URL"
+echo "  -> 提交地址: $SUBMIT_URL"
 echo "  -> 并发数量: $CONCURRENCY"
 echo "------------------------------------------------"
 
@@ -40,7 +41,9 @@ for i in $(seq 1 $CONCURRENCY); do
   (
     # 核心优化：用 -o 单独导出干净的 JSON，用 -w 捕获状态码和时间
     # 末尾加上 || echo "000 0.00" 防止 curl 彻底连不上时触发 set -e 导致子进程意外崩溃
-    CURL_OUT=$(curl -X POST "$API_URL" \
+    # 提交立刻返回任务号，再用查询端点轮询到终态。计时覆盖提交到取到结果。
+    START_AT=$(date +%s.%N)
+    CURL_OUT=$(curl -X POST "$SUBMIT_URL?task_id=concurrent-$i" \
       -H "Content-Type: multipart/form-data" \
       -F "file=@$AUDIO_FILE" \
       -F "model=$MODEL" \
@@ -48,12 +51,21 @@ for i in $(seq 1 $CONCURRENCY); do
       -F "response_format=verbose_json" \
       -F "language=Chinese" \
       -s \
-      -o "$OUTPUT_DIR/response_$i.json" \
-      -w "%{http_code} %{time_total}" || echo "000 0.00")
+      -o "$OUTPUT_DIR/submit_$i.json" \
+      -w "%{http_code}" || echo "000")
 
-    # 从 curl 的响应中拆分出状态码与总耗时
-    HTTP_CODE=$(echo "$CURL_OUT" | awk '{print $1}')
-    ELAPSED=$(echo "$CURL_OUT" | awk '{print $2}')
+    HTTP_CODE="$CURL_OUT"
+    if [ "$HTTP_CODE" -eq 200 ]; then
+      while true; do
+        curl -sS "$STATUS_URL/concurrent-$i" -o "$OUTPUT_DIR/response_$i.json"
+        TASK_STATUS=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['status'])" "$OUTPUT_DIR/response_$i.json")
+        case "$TASK_STATUS" in
+          success|failed) break ;;
+        esac
+        sleep 2
+      done
+    fi
+    ELAPSED=$(python3 -c "import time,sys;print(round(time.time()-float(sys.argv[1]),2))" "$START_AT")
 
     # 将状态记录到共享的临时日志中
     echo "$HTTP_CODE $ELAPSED" >> "$STATS_LOG"
