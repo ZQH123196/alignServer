@@ -91,11 +91,11 @@ ANCHOR_GAP_WARN_MS = 60_000
 FA_MAX_SEC = 270
 TEXT_RATE_BY_LANG = {"zh": 4.5, "en": 12.5}
 TAIL_TEXT_CAPACITY_FACTOR = 1.8
-# 接缝抖动容差（秒）。**只属于热词锚点分块这一条链路**，不是全仓通用规则。
+# 边界抖动容差（秒）。**只属于热词锚点分块这一条链路**，不是全仓通用规则。
 #
 # 为什么只有它有：相邻 chunk 的文本按热词锚点互相重叠，同一段文本会在两个音频窗口
 # 里各对齐一次；重叠区由前一个 chunk 输出，紧随其后的词（典型为标点）继承当前 chunk
-# 自己的 FA 时间戳。同一个边界的两次估边存在毫秒级差异，块接缝处就会出现时间回退。
+# 自己的 FA 时间戳。同一个边界的两次估边存在毫秒级差异，块边界处就会出现时间回退。
 #
 # 判据是**区间**：后一个词的 start 不得早于此前所有已输出词的 end。只比前一项的
 # start/end 会让「标点 end 被抬高、后一个实词起点仍在它之前」漏过去（见
@@ -104,14 +104,14 @@ TAIL_TEXT_CAPACITY_FACTOR = 1.8
 #
 # 另外两条链路（pipeline 的本地 ASR+FA、纯 FA）按 IPA 游标切文本，每段只对齐一次，
 # 不存在同一段文本的两次估边，因此不套本阈值，只在末尾做点态单调校验。
-# **两条链路的接缝行为不同是有意为之**：压平的前提是重叠来自「同一段文本被对齐两次」，
-# 不是把任何接缝偏差都吸收掉。本仓投产的只有热词这一条；将来若要启用那两条，
+# **两条链路的边界行为不同是有意为之**：压平的前提是重叠来自「同一段文本被对齐两次」，
+# 不是把任何边界偏差都吸收掉。本仓投产的只有热词这一条；将来若要启用那两条，
 # 先决定用哪条不变式，再谈共用。
 SEAM_JITTER_MAX_SEC = FA_BOUNDARY_JITTER_SEC
 
 # chunk 音频窗口两端各留余量，让 FA 的文本有落点，消除「末端差 0.2s」这类纯
 # 边界抖动（ASR 锚点 vs FA 边界）。真伪对齐（文本远超音频）余量盖不住，仍会
-# 被窗口容差/覆盖率校验抓住。与接缝容差同源，避免同一种物理量出现两把标尺。
+# 被窗口容差/覆盖率校验抓住。与边界容差同源，避免同一种物理量出现两把标尺。
 FA_CHUNK_PAD_SEC = FA_BOUNDARY_JITTER_SEC
 
 # ── 块级修复判据（一次请求 = 一个章节的一种语言）──────────────────────
@@ -1123,7 +1123,7 @@ class CloudHotwordAlignPipeline:
             )
             # 响应文本改由「真正输出的 token」拼（见下方 `text_parts`）。
             # 不再从 `fa_res` 反推：删掉重叠区要按**词**跳、而保留是按**字**判，
-            # 两种粒度混用会在接缝处重复或漏字（2026-10-27 审查 M1）。
+            # 两种粒度混用会在块边界处重复或漏字（2026-10-27 审查 M1）。
             emitted_orig_end = max(emitted_orig_end, orig_end)
 
             verdict, valid_token_count = self._diagnose_chunk(
@@ -1132,7 +1132,7 @@ class CloudHotwordAlignPipeline:
             )
             chunk_records.append({
                 "index": chunk["index"],
-                # 绝对秒（块起点 + 块内相对）：接缝上限要跨块比较，存相对值会混用两套坐标。
+                # 绝对秒（块起点 + 块内相对）：边界上限要跨块比较，存相对值会混用两套坐标。
                 "first_kept_start_abs": (audio_start_sec + kept_words[0]["start"]) if kept_words else None,
                 "origin": chunk_origin,
                 "audio_start": audio_start_sec,
@@ -1217,7 +1217,7 @@ class CloudHotwordAlignPipeline:
 
         if seam_clamp_count:
             log_warn(
-                f"块接缝钳制汇总 | 共 {seam_clamp_count} 个词条时间戳被钳制为单调（详见上方逐条 WARN）",
+                f"块边界钳制汇总 | 共 {seam_clamp_count} 个词条时间戳被钳制为单调（详见上方逐条 WARN）",
                 req_id=req_id,
             )
         self._validate_subtitle_timestamps(
@@ -1275,7 +1275,7 @@ class CloudHotwordAlignPipeline:
         pipeline 的本地 ASR+FA 与纯 FA 按游标切文本、每段只对齐一次，不调用本方法。
 
         重叠区由前一个 chunk 输出，但紧随其后的词（典型为标点，继承当前块 FA 的前词
-        end）来自当前 chunk 的对齐，两者存在毫秒级差异，接缝处可能出现小幅时间回退。
+        end）来自当前 chunk 的对齐，两者存在毫秒级差异，块边界处可能出现小幅时间回退。
 
         不变式是「每个词条的 start >= 之前所有已输出词条的 end」。只比前一项的
         start/end 不够：标点补位会把前一项的 end 抬到它自己的 start 之后，紧随其后的
@@ -1301,7 +1301,7 @@ class CloudHotwordAlignPipeline:
         drift = max(overlap, regression)
         if drift > SEAM_JITTER_MAX_SEC:
             message = (
-                f"❌ 跨 chunk 接缝时间戳回退超容差 | 起点重叠={overlap:.3f}s | "
+                f"❌ 跨块边界时间戳回退超容差 | 起点重叠={overlap:.3f}s | "
                 f"点态回退={regression:.3f}s (容差={SEAM_JITTER_MAX_SEC}s) | "
                 f"当前'{word_text}' {start:.3f}..{end:.3f}s 来源={origin} | "
                 f"前项'{p_word}' {p_start:.3f}..{p_end:.3f}s，此前最大 end={p_max_end:.3f}s "
@@ -1312,7 +1312,7 @@ class CloudHotwordAlignPipeline:
             raise FaTimestampError(message)
 
         log_warn(
-            f"块接缝时间戳钳制 | 起点重叠={overlap:.3f}s | 点态回退={regression:.3f}s | "
+            f"块边界时间戳钳制 | 起点重叠={overlap:.3f}s | 点态回退={regression:.3f}s | "
             f"'{word_text}' {start:.3f}..{end:.3f}s -> {new_start:.3f}..{new_end:.3f}s | "
             f"前项'{p_word}' {p_start:.3f}..{p_end:.3f}s，此前最大 end={p_max_end:.3f}s "
             f"来源={p_origin} | 当前来源={origin}",
@@ -1550,7 +1550,7 @@ class CloudHotwordAlignPipeline:
         - `rebuilt_words`：`_rebuild_words` 的整块输出（未裁剪）。本函数按 `keep_from`
           自己裁剪，规则与 `_trim_rebuilt_words` 相同（token 末尾落在 `keep_from` 之前即丢）。
         - `start_sec` / `end_sec`：块首 / 块尾的窗口边界（块内相对秒）。传前一块已输出的
-          最大 end 与下一块首个保留词的起点，接缝才不会倒流。
+          最大 end 与下一块首个保留词的起点，块边界才不会倒流。
 
         ## 规则（多语言共用，见 README「多语言约束」）
 
@@ -1569,7 +1569,7 @@ class CloudHotwordAlignPipeline:
         window_end = chunk_duration if end_sec is None else min(chunk_duration, end_sec)
         if window_end < window_start:
             # 上限比起点还早：说明下一个块的估计早于本块已输出的位置。块尾退回窗口终点，
-            # 交给接缝钳制处置（它只吸收小抖动，大偏差仍会抛）。
+            # 交给块边界钳制处置（它只吸收小抖动，大偏差仍会抛）。
             window_end = chunk_duration
 
         # 与 `_trim_rebuilt_words` 同一条保留规则，前缀和而非常量重算。
@@ -1757,7 +1757,7 @@ class CloudHotwordAlignPipeline:
             else:
                 end = prev_end
             if end < prev_end:
-                # 窗口被挤没时只留点态，交给接缝钳制与零时长判据处置，不在这里抛。
+                # 窗口被挤没时只留点态，交给块边界钳制与零时长判据处置，不在这里抛。
                 end = prev_end
             step = (end - prev_end) / len(positions)
             for k, index in enumerate(positions):

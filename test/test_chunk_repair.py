@@ -162,7 +162,7 @@ class RepairChunkWordsTests(unittest.TestCase):
 
 
 class RepairSeamTests(unittest.TestCase):
-    """修复必须尊重「已输出」的边界：重叠区由前块输出，接缝不能倒流。"""
+    """修复必须尊重「已输出」的边界：重叠区由前块输出，块边界不能倒流。"""
 
     def setUp(self):
         self.pipeline = CloudHotwordAlignPipeline(None, None, {})

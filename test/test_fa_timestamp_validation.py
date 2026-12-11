@@ -356,7 +356,7 @@ class NormalizeIntervalOverlapsTests(unittest.TestCase):
 
 
 class ClampSeamIntervalTests(unittest.TestCase):
-    """块接缝不变式：每个词条的 start 必须 >= 此前所有已输出词条的 end。
+    """块边界不变式：每个词条的 start 必须 >= 此前所有已输出词条的 end。
 
     2026-10-17 第 4 章事故：只比前一任的 start/end 时，「〖」被抬到
     42700..42740 后，「士」42700..43180 仍算「没回退」，下游按前词 end
@@ -429,7 +429,7 @@ class ClampSeamIntervalTests(unittest.TestCase):
         self.assertAlmostEqual(overlap, 4.0, places=6)
 
     def test_incident_stream_becomes_interval_disjoint(self) -> None:
-        # Arrange: 真实的三个词条（的 / 〖 / 士），含块接缝抖动
+        # Arrange: 真实的三个词条（的 / 〖 / 士），含块边界抖动
         stream = [("的", 42.580, 42.740), ("〖", 42.700, 42.700), ("士", 42.700, 43.180)]
 
         # Act: 按 cloud_hotword 的发射顺序逐条钳制（last_emitted 存已输出最大 end）

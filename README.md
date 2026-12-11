@@ -268,7 +268,7 @@ uv pip install flash-attn --no-build-isolation
 
 判坏与修复的常量都在 `cloud_hotword.py` 顶部：`MAX_REPAIRED_CHUNKS_PER_REQUEST`（每请求可修复的块数上限）、`CHUNK_RATE_BAND_LOW/HIGH`（语速比值容差带）、`CHUNK_ZERO_RUN_MIN`（零时长有效 token 的连续段下限）、`CHUNK_UNCOVERED_MIN_CHARS`（单块无词覆盖有效字数的下限）、`CHUNK_COVERAGE_TOLERANCE_SEC`（词流对块窗口的覆盖率容差）、`CHUNK_TOKEN_MIN_SPAN_SEC`（重摊后单个 token 的最小跨度）、`CHUNK_ANCHOR_SEARCH_CHARS`（词锚定前跳上限）。阈值只比相对量，禁止改成绝对 token/秒。
 
-`start_sec` / `end_sec`（前一块已输出的最大 end、下一块首个保留词的起点）只兜块首与块尾的缺陷段；块内缺口一律取邻居时间，否则整块会被平移。越界会让接缝处时间回退，那是 Fail-Fast 的锚点错位判据。
+`start_sec` / `end_sec`（前一块已输出的最大 end、下一块首个保留词的起点）只兜块首与块尾的缺陷段；块内缺口一律取邻居时间，否则整块会被平移。越界会让块边界处时间回退，那是 Fail-Fast 的锚点错位判据。
 
 ### 词锚定（`_rebuild_words`）
 
@@ -340,7 +340,7 @@ alignServer/
     ├── test_coverage_diagnosis.py      覆盖率诊断文案
     ├── test_env_config.py              配置 / 依赖锁 / 硬件三层检查
     ├── test_fa_reference_span.py       FA 参考文本的区间映射
-    ├── test_fa_timestamp_validation.py FA 时间戳校验、接缝钳制与结构守门
+    ├── test_fa_timestamp_validation.py FA 时间戳校验、块边界钳制与结构守门
     ├── test_fallback_chunks.py         兜底切块
     ├── test_hotword_matching.py        热词匹配
     ├── test_norm_contract.py           归一化契约

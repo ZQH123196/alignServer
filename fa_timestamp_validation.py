@@ -14,7 +14,7 @@ FA_INTERVAL_OVERLAP_MAX_SEC = 0.5
 
 
 # 跨模型边界抖动容差（秒）：chunk 窗口由 ASR 词时间戳推出，FA 是另一个模型，
-# 两者对同一个词边界的估计天然有毫秒级偏差。接缝路径已用同一量级吸收
+# 两者对同一个词边界的估计天然有毫秒级偏差。块边界处理路径已用同一量级吸收
 # （cloud_hotword.SEAM_JITTER_MAX_SEC），chunk 内窗口校验不得比它更严。
 FA_BOUNDARY_JITTER_SEC = 0.5
 
