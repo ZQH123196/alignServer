@@ -11,6 +11,12 @@ import unicodedata
 from qwen_asr import Qwen3ASRModel, Qwen3ForcedAligner
 from env_config import server_env
 from utils import get_container_cpu_count
+from language_maps import (
+    is_chinese_language,
+    is_syllabic_language,
+    resolve_epitran_code,
+    uses_character_tokens,
+)
 from silero_vad import load_silero_vad, get_speech_timestamps
 from fa_timestamp_validation import (
     FaTimestampError,
@@ -323,82 +329,9 @@ class LongAudioAlignPipeline:
         
         不支持的语言将直接 Fail-Fast 抛出异常。
         """
-        # 统一归一化：去空格并转小写
-        lang_input = (lang or "zh").lower().strip()
-
-        # =================【数据定义：分层隔离】=================
-        
-        # 1. 常用自然语言/别名 到 标准代码的映射 (Alias Map)
-        ALIAS_MAP = {
-            "chinese": "zh",
-            "english": "en",
-            "japanese": "ja",
-            "korean": "ko",
-            "french": "fr",
-            "german": "de",
-            "russian": "ru",
-        }
-
-        # 2. RFC 5646 标准代码 到 Epitran 内部代码的映射 (Standard Map)
-        RFC_5646_MAP = {
-            # 中文语系变体
-            "zh": "cmn-Hans",
-            "zh-cn": "cmn-Hans",
-            "zh-hans": "cmn-Hans",
-            "zh-sg": "cmn-Hans",
-            "cmn-hans": "cmn-Hans",
-            "zh-tw": "cmn-Hant",
-            "zh-hk": "cmn-Hant",
-            "zh-hant": "cmn-Hant",
-            "cmn-hant": "cmn-Hant",
-            
-            # 英文语系
-            "en": "eng-Latn",
-            "en-us": "eng-Latn",
-            "en-gb": "eng-Latn",
-            "eng": "eng-Latn",
-            "eng-latn": "eng-Latn",
-            
-            # 日语
-            "ja": "jpn-Latn",
-            "ja-jp": "jpn-Latn",
-            "jpn": "jpn-Latn",
-            
-            # 韩文
-            "ko": "kor-Hang",
-            "ko-kr": "kor-Hang",
-            "kor": "kor-Hang",
-            
-            # 法文
-            "fr": "fra-Latn",
-            "fr-fr": "fra-Latn",
-            "fra": "fra-Latn",
-            
-            # 德文
-            "de": "deu-Latn",
-            "de-de": "deu-Latn",
-            "deu": "deu-Latn",
-            
-            # 俄文
-            "ru": "rus-Cyrl",
-            "ru-ru": "rus-Cyrl",
-            "rus": "rus-Cyrl",
-        }
-
-        # =================【业务逻辑：两阶段解析】=================
-
-        # 第一阶段：尝试将“别名/全称”转换为“标准代码”
-        standard_key = ALIAS_MAP.get(lang_input, lang_input)
-
-        # 第二阶段：从标准映射表中获取 Epitran 对应的具体配置
-        if standard_key not in RFC_5646_MAP:
-            raise ValueError(
-                f"Unsupported language input '{lang}' (parsed as '{standard_key}').\n"
-                f"Please use standard RFC 5646 codes (e.g., 'en-US', 'zh-CN') "
-                f"or supported names (e.g., 'English', 'Chinese')."
-            )
-            
-        epitran_code = RFC_5646_MAP[standard_key]
+        # 两阶段解析（别名 → 标准码 → Epitran 码）的表与判据都在 language_maps.py：
+        # 这里只拿结果，不支持的语言由它 Fail-Fast 抛出。
+        epitran_code = resolve_epitran_code(lang)
 
         # =================【实例化与缓存】=================
 
@@ -424,13 +357,11 @@ class LongAudioAlignPipeline:
     @staticmethod
     def _uses_character_tokens(lang):
         """Return whether the language should be aligned character by character."""
-        key = (lang or "zh").lower().strip().replace("_", "-")
-        return key.startswith(("zh", "cmn", "chinese", "ja", "jpn", "japanese"))
+        return uses_character_tokens(lang)
 
     @staticmethod
     def _is_chinese_language(lang):
-        key = (lang or "zh").lower().strip().replace("_", "-")
-        return key.startswith(("zh", "cmn", "chinese"))
+        return is_chinese_language(lang)
 
     @staticmethod
     def _is_text_character(char):
@@ -1215,7 +1146,7 @@ class LongAudioAlignPipeline:
         """
         if not word_alignments: return 0.0
 
-        is_syllabic = any(kw in (run_lang or "").lower() for kw in ["zh", "chinese", "cmn", "hans", "hant", "ja", "japanese", "ko", "korean"])
+        is_syllabic = is_syllabic_language(run_lang)
         stretch_threshold = 0.35 if is_syllabic else 0.5
 
         n = len(word_alignments)
@@ -2070,7 +2001,7 @@ class LongAudioAlignPipeline:
                 # ── 首尾特例结果汇总 ──
                 if head_tail_fa_results:
                     all_diag.append("━━━ 首尾对齐结果汇总 ━━━")
-                    is_syllabic_lang = any(kw in (run_lang or "").lower() for kw in ["zh", "chinese", "cmn", "hans", "hant", "ja", "japanese", "ko", "korean"])
+                    is_syllabic_lang = is_syllabic_language(run_lang)
                     for idx in sorted(head_tail_fa_results.keys()):
                         chunk_info, ground_truth, fa_res = head_tail_fa_results[idx]
                         tag = "首" if idx == 0 else "尾"
