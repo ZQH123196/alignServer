@@ -39,6 +39,7 @@ import json
 import asyncio
 import gc
 import random
+import re
 import jieba
 import torch
 import numpy as np
@@ -47,8 +48,11 @@ import tempfile
 import uuid  
 import traceback  
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import unquote, urlsplit
 
 import async_logging
+import audio_url
 import executor
 import task_store
 import ws_endpoint
@@ -62,6 +66,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from audio_url import AudioUrlError
 from env_config import (
     StartupConfigError,
     check_device_capability,
@@ -414,6 +419,8 @@ CONFIG = {
 pipeline_instance = None
 cloud_pipeline_instance = None
 gpu_semaphore = None
+_AUDIO_URL_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="audio-url")
+"""audio_url 拉取的独立线程池：与 GPU 槽位和默认线程池解耦，下载阻塞不占计算槽位。"""
 
 VALID_ALIGNMENT_MODELS = [
     "Qwen/Qwen3-ASR-0.6B + Qwen/Qwen3-ForcedAligner-0.6B",
@@ -464,6 +471,7 @@ class AlignmentRequest:
     top_p: float | None
     n: int | None
     audio_path: str
+    audio_url: str | None = None
 
     def result_payload(self, result: dict) -> dict:
         """把 pipeline 结果编成对外结果。纯 ASR 的 json 形态只保留 text。"""
@@ -576,6 +584,7 @@ async def lifespan(app: FastAPI):
     log_info("下方出现 uvicorn 的 `Uvicorn running on ...` 行即为真正启动完成，可接收请求")
 
     yield
+    _AUDIO_URL_EXECUTOR.shutdown(wait=False, cancel_futures=True)
     log_info(f"服务正在关闭，清理资源 | {task_queue_snapshot()}")
 
 
@@ -652,11 +661,29 @@ def _log_task_failure(task_id: str, error: BaseException) -> None:
     )
 
 
+async def _fetch_audio_url_to_temp(audio_url_value: str, audio_path: str) -> int:
+    """在独立线程池里把 `audio_url` 下载到预留临时文件，策略拒绝统一转 `audio_url_error`。"""
+    loop = asyncio.get_running_loop()
+    try:
+        return await loop.run_in_executor(
+            _AUDIO_URL_EXECUTOR,
+            audio_url.fetch_audio_url,
+            audio_url_value,
+            audio_path,
+            SERVER_ENV.audio_url_policy,
+        )
+    except AudioUrlError as error:
+        raise InvalidRequest(str(error), "audio_url_error") from error
+
+
 async def run_alignment_task(task_id: str, request: AlignmentRequest) -> str:
     """任务体：等待计算区放行、取得 gpu_semaphore、调用 pipeline，返回响应体。
 
     响应体按 request 编好（纯 ASR 的 json 形态只保留 text），执行器原样存进结果，
     查询端点与提交端点都直接用它。
+
+    `audio_url` 的下载发生在进入 `world_frozen_event` / `gpu_semaphore` 之前，
+    不占 GPU 槽位、不进入 OOM 重试循环；失败按任务失败落账（error_code=audio_url_error）。
 
     req_id 仍是队列位置标识，与对外任务号并行使用。任务号同时作为日志的定位标识，
     便于按任务号把一次提交的入口行、计算行与失败行串起来。
@@ -674,6 +701,14 @@ async def run_alignment_task(task_id: str, request: AlignmentRequest) -> str:
     )
 
     try:
+        if request.audio_url is not None:
+            log_line(f"⬇️ 拉取 audio_url | {request.audio_url}")
+            try:
+                await _fetch_audio_url_to_temp(request.audio_url, request.audio_path)
+            except InvalidRequest as error:
+                log_line(f"⛔ audio_url 拉取失败 | {error}", "error")
+                raise
+            log_line(f"✅ audio_url 拉取完成 | 文件: {request.file_name or '(未命名)'}")
         result = await _align_with_retries(req_id, request, log_line, registered_at)
         return json.dumps(request.result_payload(result), ensure_ascii=False)
     except InvalidRequest as error:
@@ -885,14 +920,17 @@ def _rejection_response(error: InvalidRequest, file_name: str | None):
 
 
 def load_request(
-    audio: bytes,
+    audio: bytes | None,
     file_name: str | None,
     form: "TranscriptionForm",
+    audio_url: str | None = None,
 ) -> AlignmentRequest:
     """裁决请求并落临时文件，返回可交给执行器的载荷。
 
     非法请求在这里就抛 InvalidRequest，任务不会进入任务表；
-    合法的请求返回时音频已经落盘，临时文件的生命周期跟着任务走。
+    合法的请求返回时音频临时路径已预留，临时文件的生命周期跟着任务走。
+    给 `audio_url` 时只预留同后缀临时文件，真正下载在任务体进入 GPU 区之前。
+    `audio_url` 优先于上传文件；两者皆空即 400。
     """
     model = form.model
     is_alignment_mode = model in VALID_ALIGNMENT_MODELS
@@ -943,6 +981,32 @@ def load_request(
         raise InvalidRequest("top_p must be in (0, 1].", "invalid_request_error")
     if form.n is not None and not (1 <= form.n <= 10):
         raise InvalidRequest("n must be in [1, 10].", "invalid_request_error")
+
+    normalized_audio_url = (audio_url or "").strip() or None
+    if normalized_audio_url is not None:
+        url_path = urlsplit(normalized_audio_url).path
+        derived_file_name = unquote(os.path.basename(url_path)) or None
+        url_suffix = os.path.splitext(url_path)[1]
+        suffix = url_suffix if re.fullmatch(r"\.[A-Za-z0-9]{1,8}", url_suffix) else ".opus"
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+            audio_path = tmp.name
+        return AlignmentRequest(
+            mode=mode,
+            file_name=derived_file_name,
+            prompt=prompt,
+            response_format=form.response_format,
+            language=form.language,
+            temperature=form.temperature,
+            top_p=form.top_p,
+            n=form.n,
+            audio_path=audio_path,
+            audio_url=normalized_audio_url,
+        )
+
+    if audio is None:
+        raise InvalidRequest(
+            "The 'file' or 'audio_url' parameter is required.", "invalid_request_error"
+        )
 
     suffix = os.path.splitext(file_name)[1] if file_name else ".wav"
     with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
@@ -1065,21 +1129,23 @@ def _multipart_submit(content_type: str, body: bytes) -> AlignmentRequest:
     fields, audio, file_name = _parse_multipart_form(content_type, body)
     if "model" not in fields:
         raise InvalidRequest("The 'model' parameter is required.", "invalid_request_error")
-    if audio is None:
-        raise InvalidRequest("The 'file' parameter is required.", "invalid_request_error")
-    return load_request(
-        audio,
-        file_name,
-        TranscriptionForm(
-            model=fields["model"],
-            prompt=fields.get("prompt", ""),
-            response_format=fields.get("response_format", "json"),
-            language=fields.get("language"),
-            temperature=_optional_number(fields, "temperature", float),
-            top_p=_optional_number(fields, "top_p", float),
-            n=_optional_number(fields, "n", int),
-        ),
+    form = TranscriptionForm(
+        model=fields["model"],
+        prompt=fields.get("prompt", ""),
+        response_format=fields.get("response_format", "json"),
+        language=fields.get("language"),
+        temperature=_optional_number(fields, "temperature", float),
+        top_p=_optional_number(fields, "top_p", float),
+        n=_optional_number(fields, "n", int),
     )
+    submitted_url = (fields.get("audio_url") or "").strip()
+    if submitted_url:
+        return load_request(None, None, form, audio_url=submitted_url)
+    if audio is None:
+        raise InvalidRequest(
+            "The 'file' or 'audio_url' parameter is required.", "invalid_request_error"
+        )
+    return load_request(audio, file_name, form)
 
 
 _TASKS_EXECUTOR = executor.Executor(_TASKS, run_alignment_task, on_failure=_log_task_failure)
@@ -1111,7 +1177,8 @@ app.router.add_websocket_route(ws_endpoint.PATH, WS_ENDPOINT.handle)
 @app.post("/v1/audio/async/speech")
 async def submit_alignment_task(
     task_id: str,
-    file: UploadFile = File(..., description="要处理的音频文件"),
+    file: UploadFile | None = File(default=None, description="要处理的音频文件（与 audio_url 二选一）"),
+    audio_url: str = Form(default=None, description="音频下载链接（与 file 二选一；给出时优先从链接下载）"),
     model: str = Form(..., description="必须指定合法的 ASR、ASR+ForcedAligner 或 ForcedAligner 模型名称"),
     prompt: str = Form(default="", description="对齐模式(FA)必填，纯ASR模式选填/忽略"),
     response_format: str = Form(default="json", description="支持 json 或 verbose_json"),
@@ -1124,6 +1191,7 @@ async def submit_alignment_task(
 
     端点只做三件事：解请求、调应用层、编响应。业务分支在 load_request 与任务体里。
     非法请求在进任务表之前就被拒，返回 400 与错误类型，调用方不必再轮询。
+    `audio_url` 的下载在任务体里、进入 GPU 计算区之前完成。
     """
     final_task_id = (task_id or "").strip()
     if not final_task_id:
@@ -1132,23 +1200,28 @@ async def submit_alignment_task(
             content={"error": {"message": "task_id is required and must be non-empty", "type": "invalid_request_error"}},
         )
 
-    audio = await file.read()
+    form = TranscriptionForm(
+        model=model,
+        prompt=prompt,
+        response_format=response_format,
+        language=language,
+        temperature=temperature,
+        top_p=top_p,
+        n=n,
+    )
+    submitted_url = (audio_url or "").strip()
     try:
-        request = load_request(
-            audio,
-            file.filename,
-            TranscriptionForm(
-                model=model,
-                prompt=prompt,
-                response_format=response_format,
-                language=language,
-                temperature=temperature,
-                top_p=top_p,
-                n=n,
-            ),
-        )
+        if submitted_url:
+            request = load_request(None, None, form, audio_url=submitted_url)
+        elif file is None:
+            raise InvalidRequest(
+                "The 'file' or 'audio_url' parameter is required.", "invalid_request_error"
+            )
+        else:
+            audio = await file.read()
+            request = load_request(audio, file.filename, form)
     except InvalidRequest as error:
-        return _rejection_response(error, file.filename)
+        return _rejection_response(error, file.filename if file is not None else None)
 
     record = await _TASKS_EXECUTOR.submit(final_task_id, request)
     return {"task_id": record.task_id, "status": record.status}

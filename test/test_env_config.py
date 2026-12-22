@@ -32,7 +32,12 @@ class EnvConfigTests(unittest.TestCase):
 
     def setUp(self):
         self._saved_environ = dict(os.environ)
-        self.addCleanup(os.environ.update, self._saved_environ)
+
+        def _restore_environ():
+            os.environ.clear()
+            os.environ.update(self._saved_environ)
+
+        self.addCleanup(_restore_environ)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
 
@@ -90,13 +95,45 @@ class EnvConfigTests(unittest.TestCase):
         self.assertEqual((env.host, env.port, env.device), ("127.0.0.1", 6008, "cpu"))
         self.assertNotIn("sk-0123456789abcdef", "；".join(env.describe()))
 
+    def test_audio_url_policy_defaults_to_empty_whitelist(self):
+        env = self._load()
+
+        self.assertEqual(env.audio_url_policy.allowed_origins, ())
+        self.assertEqual(env.audio_url_policy.timeout_seconds, 60)
+        self.assertEqual(env.audio_url_policy.max_bytes, 32 * 1024 * 1024)
+        self.assertIn("AUDIO_URL 白名单=", "；".join(env.describe()))
+
+    def test_audio_url_policy_is_configurable_and_validated_at_startup(self):
+        env = self._load(
+            AUDIO_URL_ALLOWED_ORIGINS="http://a.example:8080, https://b.example",
+            AUDIO_URL_TIMEOUT_SECONDS="15",
+            AUDIO_URL_MAX_BYTES="2048",
+        )
+        self.assertEqual(env.audio_url_policy.allowed_origins, ("http://a.example:8080", "https://b.example"))
+        self.assertEqual(env.audio_url_policy.timeout_seconds, 15)
+        self.assertEqual(env.audio_url_policy.max_bytes, 2048)
+
+        with self.assertRaises(StartupConfigError) as origin_ctx:
+            self._load(AUDIO_URL_ALLOWED_ORIGINS="not-an-origin")
+        self.assertIn("AUDIO_URL_ALLOWED_ORIGINS", "；".join(origin_ctx.exception.problems))
+
+        for name in ("AUDIO_URL_TIMEOUT_SECONDS", "AUDIO_URL_MAX_BYTES"):
+            with self.assertRaises(StartupConfigError) as ctx:
+                self._load(**{name: "0"})
+            self.assertIn(name, "；".join(ctx.exception.problems))
+
 
 class DeviceValidationTests(unittest.TestCase):
     """DEVICE 写错时不能静默走错分支：pipeline 靠它选 dtype 与 attention 实现。"""
 
     def setUp(self):
         self._saved_environ = dict(os.environ)
-        self.addCleanup(os.environ.update, self._saved_environ)
+
+        def _restore_environ():
+            os.environ.clear()
+            os.environ.update(self._saved_environ)
+
+        self.addCleanup(_restore_environ)
 
     def _load(self, device):
         os.environ.clear()

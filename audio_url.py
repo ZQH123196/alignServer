@@ -1,0 +1,227 @@
+"""`audio_url` 拉取策略与最小安全防护。
+
+规则（对齐服务收链接 = 收一个服务端出网请求，必须收敛 SSRF 面）：
+
+1. 仅允许配置 origin 白名单（scheme + host + port）；白名单为空拒绝全部 `audio_url`。
+2. 拉取前 DNS 解析，拒绝私网 / 回环 / 链路本地 / 云元数据等非公网地址。
+3. 禁止重定向（`allow_redirects=False`），不自动跳转到白名单外目标。
+4. 显式 `trust_env=False`，不受环境代理变量干扰。
+5. 连接/读取超时与最大下载字节数可配，超限即失败并清理半截文件。
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import os
+import socket
+from dataclasses import dataclass
+from urllib.parse import urlsplit
+
+import requests
+
+DEFAULT_AUDIO_URL_TIMEOUT_SECONDS = 60
+DEFAULT_AUDIO_URL_MAX_BYTES = 32 * 1024 * 1024
+_CHUNK_SIZE = 64 * 1024
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+class AudioUrlError(ValueError):
+    """`audio_url` 被策略拒绝或拉取失败。"""
+
+
+@dataclass(frozen=True)
+class AudioUrlPolicy:
+    """启动期解析后的 audio_url 拉取策略。"""
+
+    allowed_origins: tuple[str, ...]
+    timeout_seconds: int
+    max_bytes: int
+
+    def describe(self) -> str:
+        origins = ", ".join(self.allowed_origins) if self.allowed_origins else "(空：拒绝全部 audio_url)"
+        return (
+            f"AUDIO_URL 白名单={origins} 超时={self.timeout_seconds}s "
+            f"最大字节={self.max_bytes}"
+        )
+
+
+def _format_origin(scheme: str, host: str, port: int) -> str:
+    display_host = f"[{host}]" if ":" in host else host
+    if port == _DEFAULT_PORTS[scheme]:
+        return f"{scheme}://{display_host}"
+    return f"{scheme}://{display_host}:{port}"
+
+
+def _parse_origin_entry(raw: str) -> tuple[str, str, int]:
+    parts = urlsplit(raw)
+    scheme = parts.scheme.lower()
+    if scheme not in _DEFAULT_PORTS:
+        raise ValueError("scheme 必须是 http 或 https")
+    if parts.username is not None or parts.password is not None:
+        raise ValueError("不允许包含用户信息")
+    host = parts.hostname
+    if not host:
+        raise ValueError("缺少主机名")
+    if parts.path not in ("", "/") or parts.query or parts.fragment:
+        raise ValueError("只能写 origin（scheme + host + port），不能带路径、查询串或片段")
+    try:
+        port = parts.port or _DEFAULT_PORTS[scheme]
+    except ValueError as error:
+        raise ValueError(f"端口非法：{error}") from error
+    return scheme, host.lower(), port
+
+
+def parse_allowed_origins(raw: str) -> tuple[tuple[str, ...], list[str]]:
+    """解析逗号分隔的 origin 白名单；返回规范化白名单与全部问题项。"""
+    origins: list[str] = []
+    problems: list[str] = []
+    for entry in raw.split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        try:
+            scheme, host, port = _parse_origin_entry(entry)
+        except ValueError as error:
+            problems.append(f"AUDIO_URL_ALLOWED_ORIGINS 条目 {entry!r} 非法：{error}")
+            continue
+        origin = _format_origin(scheme, host, port)
+        if origin not in origins:
+            origins.append(origin)
+    return tuple(origins), problems
+
+
+def is_public_ip(address: str) -> bool:
+    """地址是否属于可出网拉取的公网 IP（拒绝私网/回环/链路本地/保留/多播）。"""
+    try:
+        ip = ipaddress.ip_address(address.split("%", 1)[0])
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    ):
+        return False
+    return ip.is_global
+
+
+def validate_target_url(url: str, policy: AudioUrlPolicy) -> tuple[str, str, int]:
+    """校验 `audio_url` 形态与 origin 白名单，返回 (规范化 URL, 主机, 端口)。"""
+    raw = (url or "").strip()
+    if not raw:
+        raise AudioUrlError("audio_url 为空")
+    parts = urlsplit(raw)
+    scheme = parts.scheme.lower()
+    if scheme not in _DEFAULT_PORTS:
+        raise AudioUrlError(f"audio_url 协议不受支持: {parts.scheme or '(空)'}")
+    if parts.username is not None or parts.password is not None:
+        raise AudioUrlError("audio_url 不允许包含用户信息")
+    host = parts.hostname
+    if not host:
+        raise AudioUrlError("audio_url 缺少主机名")
+    try:
+        port = parts.port or _DEFAULT_PORTS[scheme]
+    except ValueError as error:
+        raise AudioUrlError(f"audio_url 端口非法：{error}") from error
+    if not policy.allowed_origins:
+        raise AudioUrlError("未配置 AUDIO_URL_ALLOWED_ORIGINS 白名单，拒绝拉取 audio_url")
+    origin = _format_origin(scheme, host.lower(), port)
+    if origin not in policy.allowed_origins:
+        raise AudioUrlError(f"audio_url 的 origin {origin} 不在白名单内")
+    return raw, host, port
+
+
+def _resolve_public_addresses(host: str, port: int) -> tuple[str, ...]:
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as error:
+        raise AudioUrlError(f"audio_url 主机解析失败: {host}: {error}") from error
+    addresses: list[str] = []
+    for info in infos:
+        address = info[4][0]
+        if address not in addresses:
+            addresses.append(address)
+    if not addresses:
+        raise AudioUrlError(f"audio_url 主机未解析出地址: {host}")
+    blocked = [address for address in addresses if not is_public_ip(address)]
+    if blocked:
+        raise AudioUrlError(
+            f"拒绝拉取非公网地址: {host} -> {', '.join(blocked)}"
+        )
+    return tuple(addresses)
+
+
+def _remove_if_exists(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def fetch_audio_url(url: str, dest_path: str, policy: AudioUrlPolicy) -> int:
+    """把 `url` 下载到 `dest_path`，返回写入字节数。
+
+    任何策略拒绝、HTTP 失败、超时、超字节或落盘失败都抛 `AudioUrlError`，
+    并清理已写入的半截目标文件。
+    """
+    target, host, port = validate_target_url(url, policy)
+    _resolve_public_addresses(host, port)
+
+    session = requests.Session()
+    session.trust_env = False
+    written = 0
+    try:
+        with session.get(
+            target,
+            stream=True,
+            timeout=(policy.timeout_seconds, policy.timeout_seconds),
+            allow_redirects=False,
+        ) as response:
+            if response.is_redirect or 300 <= response.status_code < 400:
+                raise AudioUrlError(f"禁止 audio_url 重定向（HTTP {response.status_code}）")
+            if not 200 <= response.status_code < 300:
+                raise AudioUrlError(f"audio_url 拉取失败（HTTP {response.status_code}）")
+            content_length = response.headers.get("Content-Length")
+            if content_length is not None:
+                try:
+                    declared_bytes = int(content_length)
+                except (TypeError, ValueError):
+                    declared_bytes = None
+                if declared_bytes is not None and declared_bytes > policy.max_bytes:
+                    raise AudioUrlError(
+                        f"audio_url 内容超过最大字节限制 {policy.max_bytes}"
+                    )
+            with open(dest_path, "wb") as output:
+                for chunk in response.iter_content(chunk_size=_CHUNK_SIZE):
+                    if not chunk:
+                        continue
+                    written += len(chunk)
+                    if written > policy.max_bytes:
+                        raise AudioUrlError(
+                            f"audio_url 内容超过最大字节限制 {policy.max_bytes}"
+                        )
+                    output.write(chunk)
+    except AudioUrlError:
+        _remove_if_exists(dest_path)
+        raise
+    except requests.Timeout as error:
+        _remove_if_exists(dest_path)
+        raise AudioUrlError(f"audio_url 拉取超时（{policy.timeout_seconds}s）") from error
+    except requests.RequestException as error:
+        _remove_if_exists(dest_path)
+        raise AudioUrlError(f"audio_url 拉取失败: {error}") from error
+    except OSError as error:
+        _remove_if_exists(dest_path)
+        raise AudioUrlError(f"audio_url 落盘失败: {error}") from error
+    finally:
+        session.close()
+
+    if written == 0:
+        _remove_if_exists(dest_path)
+        raise AudioUrlError("audio_url 返回空内容")
+    return written
