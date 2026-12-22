@@ -22,6 +22,15 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from audio_url import (
+    AudioUrlPolicy,
+    DEFAULT_AUDIO_URL_ALLOW_PRIVATE_IPS,
+    DEFAULT_AUDIO_URL_MAX_BYTES,
+    DEFAULT_AUDIO_URL_TIMEOUT_SECONDS,
+    DEFAULT_AUDIO_URL_TOTAL_TIMEOUT_SECONDS,
+    parse_allowed_origins,
+)
+
 # 必须先于任何 os.environ 读取执行
 load_dotenv()
 
@@ -68,6 +77,7 @@ class ServerEnv:
     fa_model_path: str
     dashscope_apikey: str
     logging_file: str
+    audio_url_policy: AudioUrlPolicy
 
     def describe(self) -> list[str]:
         """启动日志用的配置回执。Key 只输出首尾片段，禁止明文落日志。"""
@@ -80,6 +90,7 @@ class ServerEnv:
             f"监听={self.host}:{self.port}",
             f"百炼 Key={masked}",
             f"日志文件={self.logging_file}",
+            self.audio_url_policy.describe(),
         ]
 
 
@@ -115,6 +126,36 @@ def _check_port(raw: str, problems: list[str]) -> int:
     if not 1 <= port <= 65535:
         problems.append(f"PORT={port} 不在 1–65535 范围内")
     return port
+
+
+_BOOL_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+_BOOL_FALSE_VALUES = frozenset({"0", "false", "no", "off"})
+
+
+def _parse_bool(name: str, raw: str, default: bool, problems: list[str]) -> bool:
+    value = raw.strip().lower()
+    if not value:
+        return default
+    if value in _BOOL_TRUE_VALUES:
+        return True
+    if value in _BOOL_FALSE_VALUES:
+        return False
+    problems.append(
+        f"{name}={raw!r} 不是合法布尔值，只能是 1/true/yes/on 或 0/false/no/off"
+    )
+    return default
+
+
+def _parse_positive_int(name: str, raw: str, problems: list[str]) -> int | None:
+    try:
+        value = int(raw)
+    except ValueError:
+        problems.append(f"{name}={raw!r} 不是整数")
+        return None
+    if value < 1:
+        problems.append(f"{name}={value} 必须大于 0")
+        return None
+    return value
 
 
 def _check_device(raw: str, problems: list[str]) -> str:
@@ -300,6 +341,52 @@ def load_server_env() -> ServerEnv:
     _check_model_path("FA_MODEL_PATH", fa_model_path, problems)
     logging_file = _resolve_log_path(logging_file_raw, problems)
 
+    audio_url_origins, origin_problems = parse_allowed_origins(
+        _read("AUDIO_URL_ALLOWED_ORIGINS", "")
+    )
+    problems.extend(origin_problems)
+    audio_url_allow_private_ips = _parse_bool(
+        "AUDIO_URL_ALLOW_PRIVATE_IPS",
+        os.environ.get("AUDIO_URL_ALLOW_PRIVATE_IPS", ""),
+        DEFAULT_AUDIO_URL_ALLOW_PRIVATE_IPS,
+        problems,
+    )
+    audio_url_timeout = _parse_positive_int(
+        "AUDIO_URL_TIMEOUT_SECONDS",
+        _read("AUDIO_URL_TIMEOUT_SECONDS", str(DEFAULT_AUDIO_URL_TIMEOUT_SECONDS)),
+        problems,
+    )
+    audio_url_total_timeout = _parse_positive_int(
+        "AUDIO_URL_TOTAL_TIMEOUT_SECONDS",
+        _read(
+            "AUDIO_URL_TOTAL_TIMEOUT_SECONDS",
+            str(DEFAULT_AUDIO_URL_TOTAL_TIMEOUT_SECONDS),
+        ),
+        problems,
+    )
+    audio_url_max_bytes = _parse_positive_int(
+        "AUDIO_URL_MAX_BYTES",
+        _read("AUDIO_URL_MAX_BYTES", str(DEFAULT_AUDIO_URL_MAX_BYTES)),
+        problems,
+    )
+    audio_url_policy = AudioUrlPolicy(
+        allowed_origins=audio_url_origins,
+        timeout_seconds=(
+            DEFAULT_AUDIO_URL_TIMEOUT_SECONDS
+            if audio_url_timeout is None
+            else audio_url_timeout
+        ),
+        total_timeout_seconds=(
+            DEFAULT_AUDIO_URL_TOTAL_TIMEOUT_SECONDS
+            if audio_url_total_timeout is None
+            else audio_url_total_timeout
+        ),
+        max_bytes=(
+            DEFAULT_AUDIO_URL_MAX_BYTES if audio_url_max_bytes is None else audio_url_max_bytes
+        ),
+        allow_private_ips=audio_url_allow_private_ips,
+    )
+
     if problems:
         raise StartupConfigError(problems)
 
@@ -312,6 +399,7 @@ def load_server_env() -> ServerEnv:
         fa_model_path=fa_model_path,
         dashscope_apikey=dashscope_apikey,
         logging_file=logging_file,
+        audio_url_policy=audio_url_policy,
     )
     return _SERVER_ENV
 

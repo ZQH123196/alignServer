@@ -30,6 +30,7 @@ import os, sys, tempfile, time, json
 sys.path.insert(0, {root!r})
 os.environ["LOGGING_FILE"] = tempfile.mkdtemp() + "/alignServer.log"
 os.environ["dashscope_apikey"] = "test-key"
+os.environ["AUDIO_URL_ALLOWED_ORIGINS"] = "http://audio.example:18080"
 import env_config
 env_config.check_lockfile = lambda problems: None
 env_config.check_device_capability = lambda device, problems: ""
@@ -300,3 +301,198 @@ def test_concurrent_submissions_never_exceed_the_gpu_parallel_limit():
     print(json.dumps(peak["value"]))
     """
     assert json.loads(_run(body)) == 2
+
+
+def test_audio_url_submit_downloads_to_temp_and_cleans_it_up():
+    """给 audio_url 不比上传文件：提交后由任务体下载到临时文件，任务结束清理。"""
+    body = """
+    fetched = []
+
+    def fake_fetch(url, dest_path, policy):
+        fetched.append({"url": url, "dest": dest_path, "origins": list(policy.allowed_origins)})
+        with open(dest_path, "wb") as f:
+            f.write(b"OggS-fake-opus")
+        return 14
+
+    main.audio_url.fetch_audio_url = fake_fetch
+    fake = install(FakePipeline())
+    client = client_with_app()
+
+    response = client.post(
+        "/v1/audio/async/speech?task_id=t-url",
+        data={"model": "Qwen/Qwen3-ASR-0.6B", "audio_url": "http://audio.example:18080/download/seg1.opus"},
+    )
+    record = settle(client, "t-url")
+    used_path = fake.calls[0]["audio_path"]
+    print(json.dumps({
+        "submit": [response.status_code, response.json()["status"]],
+        "result": [record["status"], json.loads(record["result"])["text"]],
+        "fetched": fetched,
+        "used_opus": used_path.endswith(".opus"),
+        "used_path_matches": used_path == fetched[0]["dest"],
+        "temp_removed": not os.path.exists(used_path),
+    }))
+    """
+    answer = json.loads(_run(body))
+
+    assert answer["submit"] == [200, "pending"]
+    assert answer["result"] == ["success", "你好"]
+    assert answer["fetched"] == [{
+        "url": "http://audio.example:18080/download/seg1.opus",
+        "dest": answer["fetched"][0]["dest"],
+        "origins": ["http://audio.example:18080"],
+    }]
+    assert answer["used_opus"] is True
+    assert answer["used_path_matches"] is True
+    assert answer["temp_removed"] is True
+
+
+def test_audio_url_and_file_both_missing_returns_400():
+    body = """
+    install(FakePipeline())
+    client = client_with_app()
+    response = client.post(
+        "/v1/audio/async/speech?task_id=t-none",
+        data={"model": "Qwen/Qwen3-ASR-0.6B"},
+    )
+    print(json.dumps([response.status_code, response.json()["error"]["type"]]))
+    """
+    assert json.loads(_run(body)) == [400, "invalid_request_error"]
+
+
+def test_audio_url_download_failure_is_recorded_as_failed_and_cleans_temp_file():
+    body = """
+    attempted = []
+
+    def failing_fetch(url, dest_path, policy):
+        with open(dest_path, "wb") as f:
+            f.write(b"partial")
+        attempted.append(dest_path)
+        raise main.audio_url.AudioUrlError("拒绝拉取非公网地址: audio.example -> 169.254.169.254")
+
+    main.audio_url.fetch_audio_url = failing_fetch
+    fake = install(FakePipeline())
+    client = client_with_app()
+    client.post(
+        "/v1/audio/async/speech?task_id=t-fail",
+        data={"model": "Qwen/Qwen3-ASR-0.6B", "audio_url": "http://audio.example:18080/download/seg.opus"},
+    )
+    record = settle(client, "t-fail")
+    print(json.dumps([
+        record["status"],
+        record["error_code"],
+        record["error"],
+        os.path.exists(attempted[0]),
+        fake.calls,
+    ]))
+    """
+    status, error_code, error, temp_exists, pipeline_calls = json.loads(_run(body))
+
+    assert status == "failed"
+    assert error_code == "audio_url_error"
+    assert "169.254.169.254" in error
+    assert temp_exists is False
+    assert pipeline_calls == []
+
+
+def test_audio_url_download_does_not_hold_gpu_semaphore():
+    """下载发生在获取 gpu_semaphore 之前：下载阻塞期间 GPU 槽位仍空闲、模型未调用。"""
+    body = """
+    import asyncio, threading
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_fetch(url, dest_path, policy):
+        started.set()
+        release.wait(5.0)
+        with open(dest_path, "wb") as f:
+            f.write(b"OggS-fake-opus")
+        return 14
+
+    main.audio_url.fetch_audio_url = slow_fetch
+    fake = install(FakePipeline())
+    main.gpu_semaphore = asyncio.Semaphore(1)
+    client = client_with_app()
+    client.post(
+        "/v1/audio/async/speech?task_id=t-slow",
+        data={"model": "Qwen/Qwen3-ASR-0.6B", "audio_url": "http://audio.example:18080/download/seg.opus"},
+    )
+    assert started.wait(5.0)
+    during = {
+        "gpu_free": main.gpu_semaphore._value == 1,
+        "active_gpu_requests": main.active_gpu_requests,
+        "pipeline_calls": len(fake.calls),
+    }
+    release.set()
+    record = settle(client, "t-slow")
+    print(json.dumps([during, record["status"]]))
+    """
+    during, status = json.loads(_run(body))
+
+    assert during == {"gpu_free": True, "active_gpu_requests": 0, "pipeline_calls": 0}
+    assert status == "success"
+
+
+def test_audio_url_log_line_redacts_query_string():
+    body = """
+    logs = []
+    main.log = lambda *args, **kwargs: logs.append(" ".join(str(a) for a in args))
+
+    def fake_fetch(url, dest_path, policy):
+        with open(dest_path, "wb") as f:
+            f.write(b"OggS-fake-opus")
+        return 14
+
+    main.audio_url.fetch_audio_url = fake_fetch
+    install(FakePipeline())
+    client = client_with_app()
+    client.post(
+        "/v1/audio/async/speech?task_id=t-log",
+        data={
+            "model": "Qwen/Qwen3-ASR-0.6B",
+            "audio_url": "http://audio.example:18080/download/seg.opus?token=secret-123",
+        },
+    )
+    record = settle(client, "t-log")
+    print(json.dumps([record["status"], logs]))
+    """
+    status, logs = json.loads(_run(body))
+
+    assert status == "success"
+    assert any("audio_url" in line and "?***" in line for line in logs)
+    assert all("secret-123" not in line for line in logs)
+
+
+def test_multipart_submit_accepts_audio_url_and_rejects_both_missing():
+    body = """
+    boundary = "boundary123"
+
+    def multipart(fields):
+        chunks = []
+        for name, value in fields.items():
+            chunks.append(
+                f'--{boundary}\\r\\n'
+                f'Content-Disposition: form-data; name="{name}"\\r\\n\\r\\n'
+                f'{value}\\r\\n'
+            )
+        chunks.append(f'--{boundary}--\\r\\n')
+        return "".join(chunks).encode("utf-8")
+
+    content_type = f"multipart/form-data; boundary={boundary}"
+    request = main._multipart_submit(
+        content_type,
+        multipart({"model": "Qwen/Qwen3-ASR-0.6B", "audio_url": "http://audio.example:18080/download/seg1.opus"}),
+    )
+    url_ok = [request.audio_url, request.file_name, request.audio_path.endswith(".opus")]
+    os.remove(request.audio_path)
+    try:
+        main._multipart_submit(content_type, multipart({"model": "Qwen/Qwen3-ASR-0.6B"}))
+        missing = "accepted"
+    except main.InvalidRequest as error:
+        missing = error.error_type
+    print(json.dumps([url_ok, missing]))
+    """
+    url_ok, missing = json.loads(_run(body))
+
+    assert url_ok == ["http://audio.example:18080/download/seg1.opus", "seg1.opus", True]
+    assert missing == "invalid_request_error"

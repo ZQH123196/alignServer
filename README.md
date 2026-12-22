@@ -156,11 +156,35 @@ CPU 路径还须加 `--index-strategy unsafe-best-match` 并同时传 `--index-u
 
 所有字段都在启动期校验：取值不合法会**一次性报完所有问题**并拒绝启动，不会拖到某个请求中途才炸。
 
+`audio_url` 拉取策略同样在启动期校验：
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `AUDIO_URL_ALLOWED_ORIGINS` | 空 | 逗号分隔的 origin 白名单（`scheme://host[:port]`，仅 http/https）。为空时拒绝全部 `audio_url` |
+| `AUDIO_URL_ALLOW_PRIVATE_IPS` | `false` | 是否允许已命中白名单的 origin 解析到 RFC1918 / IPv6 ULA 私网地址（如分裂 DNS 场景）。仅接受空/`0`/`false`/`no`/`off` 与 `1`/`true`/`yes`/`on`，非法值拒绝启动；即使开启，仍禁止回环、链路本地、云元数据、多播、未指定与保留地址 |
+| `AUDIO_URL_TIMEOUT_SECONDS` | `60` | 拉取连接/读取超时（秒），正整数 |
+| `AUDIO_URL_TOTAL_TIMEOUT_SECONDS` | `300` | 单次下载总时长上限（秒），正整数；防慢速滴流长期占用下载线程 |
+| `AUDIO_URL_MAX_BYTES` | `33554432` | 单次拉取最大字节数，正整数 |
+
+## 音频来源：file 上传与 audio_url 拉取
+
+`POST /v1/audio/async/speech` 与 WS `submit`（multipart）同时支持两种音频来源：
+
+| 字段 | 行为 |
+|---|---|
+| `file` | 原 multipart 上传路径，100% 兼容 |
+| `audio_url` | 给出就从链接下载；同时给 `file` 时 `audio_url` 优先 |
+| 两者皆空 | 提交前拒绝，返回 400 `invalid_request_error` |
+
+`audio_url` 的下载在任务体进入 `world_frozen_event` / `gpu_semaphore` **之前**执行（独立线程池 + 既有 `requests`），不占 GPU 槽位、不进入 OOM 重试循环；落盘临时文件由任务 `finally` 清理。下载失败按任务失败落账（`error_code = "audio_url_error"`），不回退本地上传。
+
+最小安全防护：仅允许白名单内的 origin（scheme + host + port）；拉取前 DNS 解析并默认拒绝私网 / 回环 / 链路本地 / 云元数据等非公网地址（显式设置 `AUDIO_URL_ALLOW_PRIVATE_IPS=true` 时，仅对已命中白名单的 origin 额外放行 RFC1918 / IPv6 ULA 私网地址，仍拒绝回环 / 链路本地 / 云元数据 / 多播 / 未指定 / 保留地址）；连接阶段固定连到已校验 IP（防 DNS rebinding），HTTPS 仍按原主机名做 SNI 与证书校验；禁止重定向；显式 `trust_env=False`（忽略环境代理）；连接/读取超时、下载总时长与最大字节数可配；日志与错误文本中的 URL query 参数脱敏。
+
 ## 启动期检查
 
 `main.py` 在加载模型前跑三层检查，任一项不过就打印全部问题并退出（exit 1）：
 
-1. **配置层** — `PORT` 范围、`DEVICE` 枚举、模型路径形态、Python 版本下限、日志文件可写。
+1. **配置层** — `PORT` 范围、`DEVICE` 枚举、模型路径形态、Python 版本下限、日志文件可写、`audio_url` 白名单与超时/字节上限。
 2. **依赖锁层** — 比对**已装包**的版本与 `uv.lock`。绕开锁跑过一次 `uv pip install <包名>` 会在这里被抓住，而不是几小时后某个请求上炸。
 3. **硬件层** — 双向核对 `DEVICE` 与 torch 变体：`DEVICE=cuda` 但 CUDA 不可用（装成了 CPU 版），或 `DEVICE=cpu` 但 CUDA 可用（装反了），都会报错。
 
@@ -308,6 +332,7 @@ rebuild **不按序号配对**。FA 的输出单位是词，不是字：一串�
 | `audio_defect` | 400 | 这份音频与参考文本不符（当前为整章有效字缺失段超过单段容差） | 作废本章产物并重生成音频，不要原样重发 |
 | `alignment_threshold_error` | 400 | 首尾块对齐失败（来自对齐模式与云端热词模式；仅对齐是纯透传，不抛此错） | 查音频与参考文本。原样重发无意义 |
 | `fa_timestamp_error` | 400 | FA 时间戳校验未通过 | 同上 |
+| `audio_url_error` | 异步任务 failed | `audio_url` 被安全策略拒绝或下载失败（白名单、IP、重定向、超时、超字节、HTTP 非 2xx） | 查链接与白名单配置；不对同一链接盲目重试 |
 | `server_error` | 500 | 服务自身故障（含 GPU OOM 耗尽） | 可重试 |
 
 裁决体形状：
