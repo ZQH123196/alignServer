@@ -1,8 +1,11 @@
 """`audio_url` 拉取策略：origin 白名单、公网 IP 校验、固定 IP 连接、禁重定向、超时与字节上限。"""
 
+import http.server
 import os
 import socket
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -36,6 +39,24 @@ def _policy(
 
 
 PUBLIC_INFO = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 18080))]
+
+
+class _SlowDripHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Length", "100000")
+        self.end_headers()
+        end_time = time.monotonic() + 5.0
+        while time.monotonic() < end_time:
+            try:
+                self.wfile.write(b"x")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return
+            time.sleep(0.2)
+
+    def log_message(self, format, *args):
+        pass
 
 
 class FakeResponse:
@@ -361,6 +382,74 @@ class FetchAudioUrlTests(unittest.TestCase):
                 self._fetch(response, policy=_policy(total_timeout=5))
 
         self.assertIn("总时长", str(ctx.exception))
+        self.assertFalse(os.path.exists(self.dest))
+
+    def test_total_duration_limit_interrupts_real_slow_drip_socket(self):
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _SlowDripHandler)
+        server.daemon_threads = True
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{port}/slow.opus"
+        policy = _policy(
+            origins=(f"http://127.0.0.1:{port}",),
+            timeout=5,
+            total_timeout=1,
+            max_bytes=1_000_000,
+        )
+
+        started = time.monotonic()
+        with patch("audio_url._resolve_public_addresses", return_value=("127.0.0.1",)):
+            with self.assertRaises(AudioUrlError) as ctx:
+                fetch_audio_url(url, self.dest, policy)
+        elapsed = time.monotonic() - started
+
+        self.assertIn("总时长", str(ctx.exception))
+        self.assertLess(elapsed, 3.0)
+        self.assertFalse(os.path.exists(self.dest))
+
+    def test_total_duration_limit_interrupts_slow_response_headers(self):
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        release = threading.Event()
+
+        def serve():
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                return
+            with conn:
+                try:
+                    conn.recv(1024)
+                except OSError:
+                    pass
+                release.wait(3.0)
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        self.addCleanup(listener.close)
+        self.addCleanup(release.set)
+        url = f"http://127.0.0.1:{port}/slow.opus"
+        policy = _policy(
+            origins=(f"http://127.0.0.1:{port}",),
+            timeout=5,
+            total_timeout=1,
+            max_bytes=1_000_000,
+        )
+
+        started = time.monotonic()
+        with patch("audio_url._resolve_public_addresses", return_value=("127.0.0.1",)):
+            with self.assertRaises(AudioUrlError) as ctx:
+                fetch_audio_url(url, self.dest, policy)
+        elapsed = time.monotonic() - started
+
+        self.assertIn("总时长", str(ctx.exception))
+        self.assertLess(elapsed, 2.5)
         self.assertFalse(os.path.exists(self.dest))
 
     def test_network_error_does_not_leak_query_string(self):

@@ -17,6 +17,7 @@ import ipaddress
 import os
 import re
 import socket
+import threading
 import time
 from dataclasses import dataclass
 from urllib.parse import urlsplit, urlunsplit
@@ -215,28 +216,109 @@ def _connect_pinned_address(
         raise
 
 
+class _DownloadDeadlineGuard:
+    """总时长截止看门狗：到点关闭已注册 socket，打断响应头 / chunk 读取内部的阻塞。"""
+
+    def __init__(self, deadline: float):
+        self._deadline = deadline
+        self._lock = threading.Lock()
+        self._sockets: set[socket.socket] = set()
+        self._stopped = False
+        self._expired = False
+        self._stop_event = threading.Event()
+        self._thread = threading.Thread(
+            target=self._run,
+            name="audio-url-deadline",
+            daemon=True,
+        )
+        self._thread.start()
+
+    @property
+    def expired(self) -> bool:
+        with self._lock:
+            return self._expired
+
+    def remaining(self) -> float:
+        return max(0.0, self._deadline - time.monotonic())
+
+    def register(self, sock: socket.socket) -> None:
+        with self._lock:
+            self._sockets.add(sock)
+            expired = self._expired
+        if expired:
+            self._shutdown_socket(sock)
+
+    def stop(self) -> None:
+        with self._lock:
+            self._stopped = True
+        self._stop_event.set()
+        self._thread.join()
+
+    def _run(self) -> None:
+        while True:
+            remaining = self._deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if self._stop_event.wait(remaining):
+                return
+        with self._lock:
+            if self._stopped:
+                return
+            self._expired = True
+            sockets = tuple(self._sockets)
+        for sock in sockets:
+            self._shutdown_socket(sock)
+
+    @staticmethod
+    def _shutdown_socket(sock: socket.socket) -> None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
 class _PinnedAddressMixin:
     """连接层固定目标 IP；`self.host` 仍是原主机名，供 Host 头与 HTTPS SNI/校验证书使用。"""
 
     pinned_addresses: tuple[str, ...] = ()
+    deadline_guard: _DownloadDeadlineGuard | None = None
 
     def _new_conn(self) -> socket.socket:
         last_error: OSError | None = None
         timed_out = False
         for address in self.pinned_addresses:
+            connect_timeout = self.timeout
+            if self.deadline_guard is not None:
+                remaining = self.deadline_guard.remaining()
+                if remaining <= 0:
+                    raise ConnectTimeoutError(
+                        self,
+                        "audio_url 下载总时长超过上限",
+                    )
+                if connect_timeout is None or connect_timeout > remaining:
+                    connect_timeout = remaining
             try:
-                return _connect_pinned_address(
+                sock = _connect_pinned_address(
                     address,
                     self.port,
-                    self.timeout,
+                    connect_timeout,
                     self.source_address,
                     self.socket_options,
                 )
             except socket.timeout as error:
                 last_error = error
                 timed_out = True
+                continue
             except OSError as error:
                 last_error = error
+                continue
+            if self.deadline_guard is not None:
+                self.deadline_guard.register(sock)
+            return sock
         if last_error is None:
             raise NewConnectionError(self, "audio_url 目标没有可连接的已校验地址")
         if timed_out:
@@ -249,12 +331,18 @@ class _PinnedAddressMixin:
 
 def _pinned_pool_classes(
     addresses: tuple[str, ...],
+    deadline_guard: _DownloadDeadlineGuard | None = None,
 ) -> tuple[type[HTTPConnectionPool], type[HTTPSConnectionPool]]:
     class PinnedHTTPConnection(_PinnedAddressMixin, Urllib3HTTPConnection):
         pinned_addresses = addresses
+        deadline_guard = None
 
     class PinnedHTTPSConnection(_PinnedAddressMixin, Urllib3HTTPSConnection):
         pinned_addresses = addresses
+        deadline_guard = None
+
+    PinnedHTTPConnection.deadline_guard = deadline_guard
+    PinnedHTTPSConnection.deadline_guard = deadline_guard
 
     class PinnedHTTPConnectionPool(HTTPConnectionPool):
         ConnectionCls = PinnedHTTPConnection
@@ -268,8 +356,13 @@ def _pinned_pool_classes(
 class _PinnedAddressHTTPAdapter(HTTPAdapter):
     """把 urllib3 连接池的连接类替换为固定 IP 版本，阻断校验后二次解析。"""
 
-    def __init__(self, addresses: tuple[str, ...]):
+    def __init__(
+        self,
+        addresses: tuple[str, ...],
+        deadline_guard: _DownloadDeadlineGuard | None = None,
+    ):
         self._addresses = tuple(addresses)
+        self._deadline_guard = deadline_guard
         super().__init__(max_retries=0)
 
     def init_poolmanager(
@@ -280,17 +373,20 @@ class _PinnedAddressHTTPAdapter(HTTPAdapter):
         **pool_kwargs: object,
     ) -> None:
         super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
-        http_pool, https_pool = _pinned_pool_classes(self._addresses)
+        http_pool, https_pool = _pinned_pool_classes(self._addresses, self._deadline_guard)
         pool_classes = dict(self.poolmanager.pool_classes_by_scheme)
         pool_classes["http"] = http_pool
         pool_classes["https"] = https_pool
         self.poolmanager.pool_classes_by_scheme = pool_classes
 
 
-def _build_pinned_session(addresses: tuple[str, ...]) -> requests.Session:
+def _build_pinned_session(
+    addresses: tuple[str, ...],
+    deadline_guard: _DownloadDeadlineGuard | None = None,
+) -> requests.Session:
     session = requests.Session()
     session.trust_env = False
-    adapter = _PinnedAddressHTTPAdapter(addresses)
+    adapter = _PinnedAddressHTTPAdapter(addresses, deadline_guard)
     session.mount("http://", adapter)
     session.mount("https://", adapter)
     return session
@@ -312,14 +408,17 @@ def fetch_audio_url(url: str, dest_path: str, policy: AudioUrlPolicy) -> int:
     deadline = time.monotonic() + policy.total_timeout_seconds
     target, host, port = validate_target_url(url, policy)
     addresses = _resolve_public_addresses(host, port)
+    total_timeout_message = (
+        f"audio_url 下载总时长超过上限（{policy.total_timeout_seconds}s）"
+    )
 
-    session = _build_pinned_session(addresses)
+    deadline_guard = _DownloadDeadlineGuard(deadline)
+    session: requests.Session | None = None
     written = 0
     try:
+        session = _build_pinned_session(addresses, deadline_guard)
         if time.monotonic() >= deadline:
-            raise AudioUrlError(
-                f"audio_url 下载总时长超过上限（{policy.total_timeout_seconds}s）"
-            )
+            raise AudioUrlError(total_timeout_message)
         with session.get(
             target,
             stream=True,
@@ -342,10 +441,8 @@ def fetch_audio_url(url: str, dest_path: str, policy: AudioUrlPolicy) -> int:
                     )
             with open(dest_path, "wb") as output:
                 for chunk in response.iter_content(chunk_size=_CHUNK_SIZE):
-                    if time.monotonic() >= deadline:
-                        raise AudioUrlError(
-                            f"audio_url 下载总时长超过上限（{policy.total_timeout_seconds}s）"
-                        )
+                    if time.monotonic() >= deadline or deadline_guard.expired:
+                        raise AudioUrlError(total_timeout_message)
                     if not chunk:
                         continue
                     written += len(chunk)
@@ -359,18 +456,29 @@ def fetch_audio_url(url: str, dest_path: str, policy: AudioUrlPolicy) -> int:
         raise
     except requests.Timeout as error:
         _remove_if_exists(dest_path)
+        if deadline_guard.expired or time.monotonic() >= deadline:
+            raise AudioUrlError(total_timeout_message) from error
         raise AudioUrlError(f"audio_url 拉取超时（{policy.timeout_seconds}s）") from error
     except requests.RequestException as error:
         _remove_if_exists(dest_path)
+        if deadline_guard.expired or time.monotonic() >= deadline:
+            raise AudioUrlError(total_timeout_message) from error
         raise AudioUrlError(
             f"audio_url 拉取失败: {_redact_error_text(error, target)}"
         ) from error
     except OSError as error:
         _remove_if_exists(dest_path)
+        if deadline_guard.expired or time.monotonic() >= deadline:
+            raise AudioUrlError(total_timeout_message) from error
         raise AudioUrlError(f"audio_url 落盘失败: {error}") from error
     finally:
-        session.close()
+        deadline_guard.stop()
+        if session is not None:
+            session.close()
 
+    if deadline_guard.expired or time.monotonic() >= deadline:
+        _remove_if_exists(dest_path)
+        raise AudioUrlError(total_timeout_message)
     if written == 0:
         _remove_if_exists(dest_path)
         raise AudioUrlError("audio_url 返回空内容")
