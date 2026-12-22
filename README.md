@@ -162,6 +162,7 @@ CPU 路径还须加 `--index-strategy unsafe-best-match` 并同时传 `--index-u
 |---|---|---|
 | `AUDIO_URL_ALLOWED_ORIGINS` | 空 | 逗号分隔的 origin 白名单（`scheme://host[:port]`，仅 http/https）。为空时拒绝全部 `audio_url` |
 | `AUDIO_URL_TIMEOUT_SECONDS` | `60` | 拉取连接/读取超时（秒），正整数 |
+| `AUDIO_URL_TOTAL_TIMEOUT_SECONDS` | `300` | 单次下载总时长上限（秒），正整数；防慢速滴流长期占用下载线程 |
 | `AUDIO_URL_MAX_BYTES` | `33554432` | 单次拉取最大字节数，正整数 |
 
 ## 音频来源：file 上传与 audio_url 拉取
@@ -176,7 +177,7 @@ CPU 路径还须加 `--index-strategy unsafe-best-match` 并同时传 `--index-u
 
 `audio_url` 的下载在任务体进入 `world_frozen_event` / `gpu_semaphore` **之前**执行（独立线程池 + 既有 `requests`），不占 GPU 槽位、不进入 OOM 重试循环；落盘临时文件由任务 `finally` 清理。下载失败按任务失败落账（`error_code = "audio_url_error"`），不回退本地上传。
 
-最小安全防护：仅允许白名单内的 origin（scheme + host + port）；拉取前 DNS 解析并拒绝私网 / 回环 / 链路本地 / 云元数据等非公网地址；禁止重定向；显式 `trust_env=False`（忽略环境代理）；超时与最大字节数可配。
+最小安全防护：仅允许白名单内的 origin（scheme + host + port）；拉取前 DNS 解析并拒绝私网 / 回环 / 链路本地 / 云元数据等非公网地址；连接阶段固定连到已校验 IP（防 DNS rebinding），HTTPS 仍按原主机名做 SNI 与证书校验；禁止重定向；显式 `trust_env=False`（忽略环境代理）；连接/读取超时、下载总时长与最大字节数可配；日志与错误文本中的 URL query 参数脱敏。
 
 ## 启动期检查
 

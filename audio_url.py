@@ -4,25 +4,36 @@
 
 1. 仅允许配置 origin 白名单（scheme + host + port）；白名单为空拒绝全部 `audio_url`。
 2. 拉取前 DNS 解析，拒绝私网 / 回环 / 链路本地 / 云元数据等非公网地址。
-3. 禁止重定向（`allow_redirects=False`），不自动跳转到白名单外目标。
-4. 显式 `trust_env=False`，不受环境代理变量干扰。
-5. 连接/读取超时与最大下载字节数可配，超限即失败并清理半截文件。
+3. 连接阶段固定连到已校验 IP，避免二次 DNS 解析被重绑定到内网；HTTPS 仍按原主机名做 SNI 与证书校验。
+4. 禁止重定向（`allow_redirects=False`），不自动跳转到白名单外目标。
+5. 显式 `trust_env=False`，不受环境代理变量干扰。
+6. 连接/读取超时、下载总时长与最大下载字节数可配，超限即失败并清理半截文件。
+7. 日志与错误文本中的 URL query 参数脱敏。
 """
 
 from __future__ import annotations
 
 import ipaddress
 import os
+import re
 import socket
+import time
 from dataclasses import dataclass
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.connection import HTTPConnection as Urllib3HTTPConnection
+from urllib3.connection import HTTPSConnection as Urllib3HTTPSConnection
+from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
+from urllib3.exceptions import ConnectTimeoutError, NewConnectionError
 
 DEFAULT_AUDIO_URL_TIMEOUT_SECONDS = 60
+DEFAULT_AUDIO_URL_TOTAL_TIMEOUT_SECONDS = 300
 DEFAULT_AUDIO_URL_MAX_BYTES = 32 * 1024 * 1024
 _CHUNK_SIZE = 64 * 1024
 _DEFAULT_PORTS = {"http": 80, "https": 443}
+_URL_QUERY_PATTERN = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://[^\s?#]+)\?[^\s#]*")
 
 
 class AudioUrlError(ValueError):
@@ -36,12 +47,13 @@ class AudioUrlPolicy:
     allowed_origins: tuple[str, ...]
     timeout_seconds: int
     max_bytes: int
+    total_timeout_seconds: int = DEFAULT_AUDIO_URL_TOTAL_TIMEOUT_SECONDS
 
     def describe(self) -> str:
         origins = ", ".join(self.allowed_origins) if self.allowed_origins else "(空：拒绝全部 audio_url)"
         return (
             f"AUDIO_URL 白名单={origins} 超时={self.timeout_seconds}s "
-            f"最大字节={self.max_bytes}"
+            f"总时长={self.total_timeout_seconds}s 最大字节={self.max_bytes}"
         )
 
 
@@ -156,6 +168,134 @@ def _resolve_public_addresses(host: str, port: int) -> tuple[str, ...]:
     return tuple(addresses)
 
 
+def redact_url_for_log(url: str) -> str:
+    """日志用的 URL：把查询串整体替换为 `***`，避免泄露签名或令牌。"""
+    raw = (url or "").strip()
+    parts = urlsplit(raw)
+    if not parts.query:
+        return raw
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, "***", parts.fragment))
+
+
+def redact_url_queries(text: str) -> str:
+    """脱敏任意外部错误文本里的绝对 URL 查询串。"""
+    return _URL_QUERY_PATTERN.sub(r"\1?***", text)
+
+
+def _redact_error_text(error: BaseException, target: str) -> str:
+    message = str(error)
+    query = urlsplit(target).query
+    if query:
+        message = message.replace(query, "***")
+    message = message.replace(target, redact_url_for_log(target))
+    return redact_url_queries(message)
+
+
+def _connect_pinned_address(
+    address: str,
+    port: int,
+    timeout: float | int | None,
+    source_address: tuple[str, int] | None,
+    socket_options: tuple[tuple[int, int, int], ...] | None,
+) -> socket.socket:
+    """直接连接已校验 IP 字面量，不再触发 DNS 解析。"""
+    family = socket.AF_INET6 if ipaddress.ip_address(address).version == 6 else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        if socket_options:
+            for option in socket_options:
+                sock.setsockopt(*option)
+        sock.settimeout(timeout)
+        if source_address:
+            sock.bind(source_address)
+        sock.connect((address, port))
+        return sock
+    except BaseException:
+        sock.close()
+        raise
+
+
+class _PinnedAddressMixin:
+    """连接层固定目标 IP；`self.host` 仍是原主机名，供 Host 头与 HTTPS SNI/校验证书使用。"""
+
+    pinned_addresses: tuple[str, ...] = ()
+
+    def _new_conn(self) -> socket.socket:
+        last_error: OSError | None = None
+        timed_out = False
+        for address in self.pinned_addresses:
+            try:
+                return _connect_pinned_address(
+                    address,
+                    self.port,
+                    self.timeout,
+                    self.source_address,
+                    self.socket_options,
+                )
+            except socket.timeout as error:
+                last_error = error
+                timed_out = True
+            except OSError as error:
+                last_error = error
+        if last_error is None:
+            raise NewConnectionError(self, "audio_url 目标没有可连接的已校验地址")
+        if timed_out:
+            raise ConnectTimeoutError(
+                self,
+                f"Connection to {self.host} timed out. (connect timeout={self.timeout})",
+            ) from last_error
+        raise NewConnectionError(self, f"Failed to establish a new connection: {last_error}") from last_error
+
+
+def _pinned_pool_classes(
+    addresses: tuple[str, ...],
+) -> tuple[type[HTTPConnectionPool], type[HTTPSConnectionPool]]:
+    class PinnedHTTPConnection(_PinnedAddressMixin, Urllib3HTTPConnection):
+        pinned_addresses = addresses
+
+    class PinnedHTTPSConnection(_PinnedAddressMixin, Urllib3HTTPSConnection):
+        pinned_addresses = addresses
+
+    class PinnedHTTPConnectionPool(HTTPConnectionPool):
+        ConnectionCls = PinnedHTTPConnection
+
+    class PinnedHTTPSConnectionPool(HTTPSConnectionPool):
+        ConnectionCls = PinnedHTTPSConnection
+
+    return PinnedHTTPConnectionPool, PinnedHTTPSConnectionPool
+
+
+class _PinnedAddressHTTPAdapter(HTTPAdapter):
+    """把 urllib3 连接池的连接类替换为固定 IP 版本，阻断校验后二次解析。"""
+
+    def __init__(self, addresses: tuple[str, ...]):
+        self._addresses = tuple(addresses)
+        super().__init__(max_retries=0)
+
+    def init_poolmanager(
+        self,
+        connections: int,
+        maxsize: int,
+        block: bool = False,
+        **pool_kwargs: object,
+    ) -> None:
+        super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
+        http_pool, https_pool = _pinned_pool_classes(self._addresses)
+        pool_classes = dict(self.poolmanager.pool_classes_by_scheme)
+        pool_classes["http"] = http_pool
+        pool_classes["https"] = https_pool
+        self.poolmanager.pool_classes_by_scheme = pool_classes
+
+
+def _build_pinned_session(addresses: tuple[str, ...]) -> requests.Session:
+    session = requests.Session()
+    session.trust_env = False
+    adapter = _PinnedAddressHTTPAdapter(addresses)
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
+    return session
+
+
 def _remove_if_exists(path: str) -> None:
     try:
         os.remove(path)
@@ -169,13 +309,17 @@ def fetch_audio_url(url: str, dest_path: str, policy: AudioUrlPolicy) -> int:
     任何策略拒绝、HTTP 失败、超时、超字节或落盘失败都抛 `AudioUrlError`，
     并清理已写入的半截目标文件。
     """
+    deadline = time.monotonic() + policy.total_timeout_seconds
     target, host, port = validate_target_url(url, policy)
-    _resolve_public_addresses(host, port)
+    addresses = _resolve_public_addresses(host, port)
 
-    session = requests.Session()
-    session.trust_env = False
+    session = _build_pinned_session(addresses)
     written = 0
     try:
+        if time.monotonic() >= deadline:
+            raise AudioUrlError(
+                f"audio_url 下载总时长超过上限（{policy.total_timeout_seconds}s）"
+            )
         with session.get(
             target,
             stream=True,
@@ -198,6 +342,10 @@ def fetch_audio_url(url: str, dest_path: str, policy: AudioUrlPolicy) -> int:
                     )
             with open(dest_path, "wb") as output:
                 for chunk in response.iter_content(chunk_size=_CHUNK_SIZE):
+                    if time.monotonic() >= deadline:
+                        raise AudioUrlError(
+                            f"audio_url 下载总时长超过上限（{policy.total_timeout_seconds}s）"
+                        )
                     if not chunk:
                         continue
                     written += len(chunk)
@@ -214,7 +362,9 @@ def fetch_audio_url(url: str, dest_path: str, policy: AudioUrlPolicy) -> int:
         raise AudioUrlError(f"audio_url 拉取超时（{policy.timeout_seconds}s）") from error
     except requests.RequestException as error:
         _remove_if_exists(dest_path)
-        raise AudioUrlError(f"audio_url 拉取失败: {error}") from error
+        raise AudioUrlError(
+            f"audio_url 拉取失败: {_redact_error_text(error, target)}"
+        ) from error
     except OSError as error:
         _remove_if_exists(dest_path)
         raise AudioUrlError(f"audio_url 落盘失败: {error}") from error

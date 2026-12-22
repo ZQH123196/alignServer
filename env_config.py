@@ -26,6 +26,7 @@ from audio_url import (
     AudioUrlPolicy,
     DEFAULT_AUDIO_URL_MAX_BYTES,
     DEFAULT_AUDIO_URL_TIMEOUT_SECONDS,
+    DEFAULT_AUDIO_URL_TOTAL_TIMEOUT_SECONDS,
     parse_allowed_origins,
 )
 
@@ -330,6 +331,14 @@ def load_server_env() -> ServerEnv:
         _read("AUDIO_URL_TIMEOUT_SECONDS", str(DEFAULT_AUDIO_URL_TIMEOUT_SECONDS)),
         problems,
     )
+    audio_url_total_timeout = _parse_positive_int(
+        "AUDIO_URL_TOTAL_TIMEOUT_SECONDS",
+        _read(
+            "AUDIO_URL_TOTAL_TIMEOUT_SECONDS",
+            str(DEFAULT_AUDIO_URL_TOTAL_TIMEOUT_SECONDS),
+        ),
+        problems,
+    )
     audio_url_max_bytes = _parse_positive_int(
         "AUDIO_URL_MAX_BYTES",
         _read("AUDIO_URL_MAX_BYTES", str(DEFAULT_AUDIO_URL_MAX_BYTES)),
@@ -341,6 +350,11 @@ def load_server_env() -> ServerEnv:
             DEFAULT_AUDIO_URL_TIMEOUT_SECONDS
             if audio_url_timeout is None
             else audio_url_timeout
+        ),
+        total_timeout_seconds=(
+            DEFAULT_AUDIO_URL_TOTAL_TIMEOUT_SECONDS
+            if audio_url_total_timeout is None
+            else audio_url_total_timeout
         ),
         max_bytes=(
             DEFAULT_AUDIO_URL_MAX_BYTES if audio_url_max_bytes is None else audio_url_max_bytes

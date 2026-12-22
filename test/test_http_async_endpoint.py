@@ -433,6 +433,36 @@ def test_audio_url_download_does_not_hold_gpu_semaphore():
     assert status == "success"
 
 
+def test_audio_url_log_line_redacts_query_string():
+    body = """
+    logs = []
+    main.log = lambda *args, **kwargs: logs.append(" ".join(str(a) for a in args))
+
+    def fake_fetch(url, dest_path, policy):
+        with open(dest_path, "wb") as f:
+            f.write(b"OggS-fake-opus")
+        return 14
+
+    main.audio_url.fetch_audio_url = fake_fetch
+    install(FakePipeline())
+    client = client_with_app()
+    client.post(
+        "/v1/audio/async/speech?task_id=t-log",
+        data={
+            "model": "Qwen/Qwen3-ASR-0.6B",
+            "audio_url": "http://audio.example:18080/download/seg.opus?token=secret-123",
+        },
+    )
+    record = settle(client, "t-log")
+    print(json.dumps([record["status"], logs]))
+    """
+    status, logs = json.loads(_run(body))
+
+    assert status == "success"
+    assert any("audio_url" in line and "?***" in line for line in logs)
+    assert all("secret-123" not in line for line in logs)
+
+
 def test_multipart_submit_accepts_audio_url_and_rejects_both_missing():
     body = """
     boundary = "boundary123"

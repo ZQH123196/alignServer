@@ -100,6 +100,7 @@ class EnvConfigTests(unittest.TestCase):
 
         self.assertEqual(env.audio_url_policy.allowed_origins, ())
         self.assertEqual(env.audio_url_policy.timeout_seconds, 60)
+        self.assertEqual(env.audio_url_policy.total_timeout_seconds, 300)
         self.assertEqual(env.audio_url_policy.max_bytes, 32 * 1024 * 1024)
         self.assertIn("AUDIO_URL 白名单=", "；".join(env.describe()))
 
@@ -107,17 +108,19 @@ class EnvConfigTests(unittest.TestCase):
         env = self._load(
             AUDIO_URL_ALLOWED_ORIGINS="http://a.example:8080, https://b.example",
             AUDIO_URL_TIMEOUT_SECONDS="15",
+            AUDIO_URL_TOTAL_TIMEOUT_SECONDS="120",
             AUDIO_URL_MAX_BYTES="2048",
         )
         self.assertEqual(env.audio_url_policy.allowed_origins, ("http://a.example:8080", "https://b.example"))
         self.assertEqual(env.audio_url_policy.timeout_seconds, 15)
+        self.assertEqual(env.audio_url_policy.total_timeout_seconds, 120)
         self.assertEqual(env.audio_url_policy.max_bytes, 2048)
 
         with self.assertRaises(StartupConfigError) as origin_ctx:
             self._load(AUDIO_URL_ALLOWED_ORIGINS="not-an-origin")
         self.assertIn("AUDIO_URL_ALLOWED_ORIGINS", "；".join(origin_ctx.exception.problems))
 
-        for name in ("AUDIO_URL_TIMEOUT_SECONDS", "AUDIO_URL_MAX_BYTES"):
+        for name in ("AUDIO_URL_TIMEOUT_SECONDS", "AUDIO_URL_TOTAL_TIMEOUT_SECONDS", "AUDIO_URL_MAX_BYTES"):
             with self.assertRaises(StartupConfigError) as ctx:
                 self._load(**{name: "0"})
             self.assertIn(name, "；".join(ctx.exception.problems))

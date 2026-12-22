@@ -702,11 +702,14 @@ async def run_alignment_task(task_id: str, request: AlignmentRequest) -> str:
 
     try:
         if request.audio_url is not None:
-            log_line(f"⬇️ 拉取 audio_url | {request.audio_url}")
+            log_line(f"⬇️ 拉取 audio_url | {audio_url.redact_url_for_log(request.audio_url)}")
             try:
                 await _fetch_audio_url_to_temp(request.audio_url, request.audio_path)
             except InvalidRequest as error:
-                log_line(f"⛔ audio_url 拉取失败 | {error}", "error")
+                log_line(
+                    f"⛔ audio_url 拉取失败 | {audio_url.redact_url_queries(str(error))}",
+                    "error",
+                )
                 raise
             log_line(f"✅ audio_url 拉取完成 | 文件: {request.file_name or '(未命名)'}")
         result = await _align_with_retries(req_id, request, log_line, registered_at)

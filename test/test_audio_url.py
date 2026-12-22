@@ -1,4 +1,4 @@
-"""`audio_url` 拉取策略：origin 白名单、公网 IP 校验、禁重定向、超时与字节上限。"""
+"""`audio_url` 拉取策略：origin 白名单、公网 IP 校验、固定 IP 连接、禁重定向、超时与字节上限。"""
 
 import os
 import socket
@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import audio_url
 import requests
 
 from audio_url import (
@@ -14,12 +15,24 @@ from audio_url import (
     fetch_audio_url,
     is_public_ip,
     parse_allowed_origins,
+    redact_url_for_log,
+    redact_url_queries,
     validate_target_url,
 )
 
 
-def _policy(origins=("http://audio.example:18080",), timeout=5, max_bytes=100) -> AudioUrlPolicy:
-    return AudioUrlPolicy(allowed_origins=origins, timeout_seconds=timeout, max_bytes=max_bytes)
+def _policy(
+    origins=("http://audio.example:18080",),
+    timeout=5,
+    max_bytes=100,
+    total_timeout=300,
+) -> AudioUrlPolicy:
+    return AudioUrlPolicy(
+        allowed_origins=origins,
+        timeout_seconds=timeout,
+        total_timeout_seconds=total_timeout,
+        max_bytes=max_bytes,
+    )
 
 
 PUBLIC_INFO = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 18080))]
@@ -41,6 +54,8 @@ class FakeResponse:
 
     def iter_content(self, chunk_size=64 * 1024):
         for chunk in self._chunks:
+            if callable(chunk):
+                chunk = chunk()
             yield chunk
         if self._error is not None:
             raise self._error
@@ -54,7 +69,11 @@ class FakeSession:
         self.trust_env = True
         self.closed = False
         self.get_calls: list[tuple[tuple, dict]] = []
+        self.adapters: dict[str, object] = {}
         FakeSession.instances.append(self)
+
+    def mount(self, prefix, adapter):
+        self.adapters[prefix] = adapter
 
     def get(self, *args, **kwargs):
         self.get_calls.append((args, kwargs))
@@ -164,6 +183,94 @@ class PublicIpTests(unittest.TestCase):
         self.assertEqual(FakeSession.instances, [])
 
 
+class PinnedConnectionTests(unittest.TestCase):
+    def test_https_connection_uses_validated_ip_but_keeps_hostname_for_sni(self):
+        # Arrange
+        _, https_pool = audio_url._pinned_pool_classes(("93.184.216.34",))
+        connection = https_pool.ConnectionCls(host="audio.example", port=443)
+        fake_sock = object()
+
+        # Act
+        with (
+            patch.object(audio_url, "_connect_pinned_address", return_value=fake_sock) as connect,
+            patch("audio_url.socket.getaddrinfo") as getaddrinfo,
+        ):
+            sock = connection._new_conn()
+
+        # Assert
+        self.assertIs(sock, fake_sock)
+        self.assertEqual(connection.host, "audio.example")
+        self.assertEqual(connect.call_args.args[0], "93.184.216.34")
+        self.assertEqual(connect.call_args.args[1], 443)
+        getaddrinfo.assert_not_called()
+
+    def test_connect_pinned_address_connects_ip_literal_without_dns_lookup(self):
+        # Arrange
+        with (
+            patch("audio_url.socket.socket") as socket_ctor,
+            patch("audio_url.socket.getaddrinfo") as getaddrinfo,
+        ):
+            fake_sock = socket_ctor.return_value
+
+            # Act
+            sock = audio_url._connect_pinned_address(
+                "93.184.216.34",
+                18080,
+                5,
+                None,
+                ((socket.IPPROTO_TCP, socket.TCP_NODELAY, 1),),
+            )
+
+        # Assert
+        self.assertIs(sock, fake_sock)
+        socket_ctor.assert_called_once_with(socket.AF_INET, socket.SOCK_STREAM)
+        fake_sock.setsockopt.assert_called_once_with(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        fake_sock.settimeout.assert_called_once_with(5)
+        fake_sock.connect.assert_called_once_with(("93.184.216.34", 18080))
+        getaddrinfo.assert_not_called()
+
+    def test_http_connection_retries_next_validated_address_without_dns(self):
+        # Arrange
+        http_pool, _ = audio_url._pinned_pool_classes(("93.184.216.34", "93.184.216.35"))
+        connection = http_pool.ConnectionCls(host="audio.example", port=18080)
+        fake_sock = object()
+
+        # Act
+        with (
+            patch.object(
+                audio_url,
+                "_connect_pinned_address",
+                side_effect=[OSError("first down"), fake_sock],
+            ) as connect,
+            patch("audio_url.socket.getaddrinfo") as getaddrinfo,
+        ):
+            sock = connection._new_conn()
+
+        # Assert
+        self.assertIs(sock, fake_sock)
+        self.assertEqual([c.args[0] for c in connect.call_args_list], ["93.184.216.34", "93.184.216.35"])
+        getaddrinfo.assert_not_called()
+
+
+class RedactionTests(unittest.TestCase):
+    def test_url_for_log_replaces_query_string(self):
+        self.assertEqual(
+            redact_url_for_log("http://audio.example:18080/download/a.opus?token=secret&x=1"),
+            "http://audio.example:18080/download/a.opus?***",
+        )
+
+    def test_url_for_log_keeps_url_without_query(self):
+        url = "http://audio.example:18080/download/a.opus"
+        self.assertEqual(redact_url_for_log(url), url)
+
+    def test_url_queries_in_error_text_are_redacted(self):
+        message = "failed http://audio.example:18080/a.opus?token=secret while saving"
+        self.assertEqual(
+            redact_url_queries(message),
+            "failed http://audio.example:18080/a.opus?*** while saving",
+        )
+
+
 class FetchAudioUrlTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -173,14 +280,10 @@ class FetchAudioUrlTests(unittest.TestCase):
         self.getaddrinfo.start()
         self.addCleanup(self.getaddrinfo.stop)
 
-    def _fetch(self, response, policy=None):
+    def _fetch(self, response, policy=None, url="http://audio.example:18080/download/a.opus"):
         session_cls = _fake_session(response)
         with patch("audio_url.requests.Session", session_cls):
-            result = fetch_audio_url(
-                "http://audio.example:18080/download/a.opus",
-                self.dest,
-                policy or _policy(),
-            )
+            result = fetch_audio_url(url, self.dest, policy or _policy())
         return result, session_cls
 
     def test_happy_path_writes_bytes_and_disables_env_proxy_and_redirects(self):
@@ -198,6 +301,8 @@ class FetchAudioUrlTests(unittest.TestCase):
         self.assertFalse(kwargs["allow_redirects"])
         self.assertTrue(kwargs["stream"])
         self.assertEqual(kwargs["timeout"], (5, 5))
+        self.assertEqual(set(session.adapters), {"http://", "https://"})
+        self.assertEqual(session.adapters["http://"]._addresses, ("93.184.216.34",))
 
     def test_redirect_is_rejected(self):
         with self.assertRaises(AudioUrlError) as ctx:
@@ -239,4 +344,35 @@ class FetchAudioUrlTests(unittest.TestCase):
         with self.assertRaises(AudioUrlError) as ctx:
             self._fetch(FakeResponse(chunks=[]))
         self.assertIn("空内容", str(ctx.exception))
+        self.assertFalse(os.path.exists(self.dest))
+
+    def test_total_duration_limit_rejects_slow_drip_and_removes_partial_file(self):
+        clock = {"now": 0.0}
+
+        def slow_chunk(payload):
+            def produce():
+                clock["now"] += 3.0
+                return payload
+            return produce
+
+        response = FakeResponse(chunks=[slow_chunk(b"a"), slow_chunk(b"b")])
+        with patch("audio_url.time.monotonic", side_effect=lambda: clock["now"]):
+            with self.assertRaises(AudioUrlError) as ctx:
+                self._fetch(response, policy=_policy(total_timeout=5))
+
+        self.assertIn("总时长", str(ctx.exception))
+        self.assertFalse(os.path.exists(self.dest))
+
+    def test_network_error_does_not_leak_query_string(self):
+        secret = "token=super-secret"
+        url = f"http://audio.example:18080/download/a.opus?{secret}"
+        error = requests.ConnectionError(
+            f"Max retries exceeded with url: /download/a.opus?{secret}"
+        )
+
+        with self.assertRaises(AudioUrlError) as ctx:
+            self._fetch(error, url=url)
+
+        self.assertNotIn("super-secret", str(ctx.exception))
+        self.assertIn("?***", str(ctx.exception))
         self.assertFalse(os.path.exists(self.dest))
