@@ -24,6 +24,7 @@ from dotenv import load_dotenv
 
 from audio_url import (
     AudioUrlPolicy,
+    DEFAULT_AUDIO_URL_ALLOW_PRIVATE_IPS,
     DEFAULT_AUDIO_URL_MAX_BYTES,
     DEFAULT_AUDIO_URL_TIMEOUT_SECONDS,
     DEFAULT_AUDIO_URL_TOTAL_TIMEOUT_SECONDS,
@@ -125,6 +126,24 @@ def _check_port(raw: str, problems: list[str]) -> int:
     if not 1 <= port <= 65535:
         problems.append(f"PORT={port} 不在 1–65535 范围内")
     return port
+
+
+_BOOL_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+_BOOL_FALSE_VALUES = frozenset({"0", "false", "no", "off"})
+
+
+def _parse_bool(name: str, raw: str, default: bool, problems: list[str]) -> bool:
+    value = raw.strip().lower()
+    if not value:
+        return default
+    if value in _BOOL_TRUE_VALUES:
+        return True
+    if value in _BOOL_FALSE_VALUES:
+        return False
+    problems.append(
+        f"{name}={raw!r} 不是合法布尔值，只能是 1/true/yes/on 或 0/false/no/off"
+    )
+    return default
 
 
 def _parse_positive_int(name: str, raw: str, problems: list[str]) -> int | None:
@@ -326,6 +345,12 @@ def load_server_env() -> ServerEnv:
         _read("AUDIO_URL_ALLOWED_ORIGINS", "")
     )
     problems.extend(origin_problems)
+    audio_url_allow_private_ips = _parse_bool(
+        "AUDIO_URL_ALLOW_PRIVATE_IPS",
+        os.environ.get("AUDIO_URL_ALLOW_PRIVATE_IPS", ""),
+        DEFAULT_AUDIO_URL_ALLOW_PRIVATE_IPS,
+        problems,
+    )
     audio_url_timeout = _parse_positive_int(
         "AUDIO_URL_TIMEOUT_SECONDS",
         _read("AUDIO_URL_TIMEOUT_SECONDS", str(DEFAULT_AUDIO_URL_TIMEOUT_SECONDS)),
@@ -359,6 +384,7 @@ def load_server_env() -> ServerEnv:
         max_bytes=(
             DEFAULT_AUDIO_URL_MAX_BYTES if audio_url_max_bytes is None else audio_url_max_bytes
         ),
+        allow_private_ips=audio_url_allow_private_ips,
     )
 
     if problems:

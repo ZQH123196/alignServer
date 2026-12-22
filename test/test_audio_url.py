@@ -18,6 +18,7 @@ from audio_url import (
     AudioUrlError,
     AudioUrlPolicy,
     fetch_audio_url,
+    is_allowed_ip,
     is_public_ip,
     parse_allowed_origins,
     redact_url_for_log,
@@ -31,12 +32,14 @@ def _policy(
     timeout=5,
     max_bytes=100,
     total_timeout=300,
+    allow_private_ips=False,
 ) -> AudioUrlPolicy:
     return AudioUrlPolicy(
         allowed_origins=origins,
         timeout_seconds=timeout,
         total_timeout_seconds=total_timeout,
         max_bytes=max_bytes,
+        allow_private_ips=allow_private_ips,
     )
 
 
@@ -268,6 +271,178 @@ class PublicIpTests(unittest.TestCase):
         self.assertIn("非公网地址", str(ctx.exception))
         self.assertEqual(FakeSession.instances, [])
 
+    def test_default_policy_still_rejects_private_ip_172_30_54_2(self):
+        # Arrange
+        infos = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("172.30.54.2", 18080))]
+
+        # Act & Assert
+        with (
+            patch("audio_url.socket.getaddrinfo", return_value=infos),
+            patch("audio_url.requests.Session", FakeSession),
+        ):
+            FakeSession.instances = []
+            with self.assertRaises(AudioUrlError) as ctx:
+                fetch_audio_url(
+                    "http://audio.example:18080/a.opus",
+                    "/tmp/never-written.opus",
+                    _policy(),
+                )
+        self.assertIn("非公网地址", str(ctx.exception))
+        self.assertEqual(FakeSession.instances, [])
+
+    def test_allow_private_ips_permits_rfc1918_and_ula_on_whitelisted_origin(self):
+        # Arrange
+        cases = (
+            ("172.30.54.2", socket.AF_INET),
+            ("10.0.0.1", socket.AF_INET),
+            ("192.168.1.10", socket.AF_INET),
+            ("fc00::1", socket.AF_INET6),
+            ("::ffff:172.30.54.2", socket.AF_INET6),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "seg.opus")
+            for ip, family in cases:
+                with self.subTest(ip=ip):
+                    infos = [(family, socket.SOCK_STREAM, 6, "", (ip, 18080))]
+                    session_cls = _fake_session(FakeResponse(chunks=[b"OggS"]))
+                    policy = _policy(allow_private_ips=True)
+
+                    # Act
+                    with (
+                        patch("audio_url.socket.getaddrinfo", return_value=infos),
+                        patch("audio_url.requests.Session", session_cls),
+                    ):
+                        written = fetch_audio_url(
+                            "http://audio.example:18080/a.opus", dest, policy
+                        )
+
+                    # Assert
+                    self.assertEqual(written, 4)
+                    self.assertEqual(len(FakeSession.instances), 1)
+                    session = FakeSession.instances[0]
+                    self.assertFalse(session.trust_env)
+                    self.assertEqual(session.adapters["http://"]._addresses, (ip,))
+
+    def test_allow_private_ips_still_rejects_non_whitelisted_origin(self):
+        # Arrange
+        policy = _policy(allow_private_ips=True)
+
+        # Act & Assert
+        with (
+            patch("audio_url.socket.getaddrinfo") as getaddrinfo,
+            patch("audio_url.requests.Session", FakeSession),
+        ):
+            FakeSession.instances = []
+            with self.assertRaises(AudioUrlError) as ctx:
+                fetch_audio_url(
+                    "http://other.example:18080/a.opus",
+                    "/tmp/never-written.opus",
+                    policy,
+                )
+        self.assertIn("不在白名单", str(ctx.exception))
+        getaddrinfo.assert_not_called()
+        self.assertEqual(FakeSession.instances, [])
+
+    def test_allow_private_ips_still_rejects_loopback_link_local_metadata_multicast_unspecified_reserved(self):
+        # Arrange
+        forbidden = (
+            ("127.0.0.1", socket.AF_INET),
+            ("::1", socket.AF_INET6),
+            ("::ffff:127.0.0.1", socket.AF_INET6),
+            ("169.254.169.254", socket.AF_INET),
+            ("fe80::1", socket.AF_INET6),
+            ("::ffff:169.254.169.254", socket.AF_INET6),
+            ("0.0.0.0", socket.AF_INET),
+            ("::", socket.AF_INET6),
+            ("224.0.0.1", socket.AF_INET),
+            ("ff02::1", socket.AF_INET6),
+            ("240.0.0.1", socket.AF_INET),
+            ("255.255.255.255", socket.AF_INET),
+            ("100.100.100.200", socket.AF_INET),
+            ("192.0.2.1", socket.AF_INET),
+            ("2001:db8::1", socket.AF_INET6),
+        )
+        policy = _policy(allow_private_ips=True)
+
+        # Act & Assert
+        for ip, family in forbidden:
+            with self.subTest(ip=ip):
+                self.assertFalse(is_allowed_ip(ip, allow_private_ips=True), ip)
+                infos = [(family, socket.SOCK_STREAM, 6, "", (ip, 18080))]
+                with (
+                    patch("audio_url.socket.getaddrinfo", return_value=infos),
+                    patch("audio_url.requests.Session", FakeSession),
+                ):
+                    FakeSession.instances = []
+                    with self.assertRaises(AudioUrlError) as ctx:
+                        fetch_audio_url(
+                            "http://audio.example:18080/a.opus",
+                            "/tmp/never-written.opus",
+                            policy,
+                        )
+                self.assertIn(ip, str(ctx.exception))
+                self.assertEqual(FakeSession.instances, [])
+
+    def test_allow_private_ips_rejects_mixed_private_and_metadata_dns_result(self):
+        # Arrange
+        infos = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("172.30.54.2", 18080)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 18080)),
+        ]
+        policy = _policy(allow_private_ips=True)
+
+        # Act & Assert
+        with (
+            patch("audio_url.socket.getaddrinfo", return_value=infos),
+            patch("audio_url.requests.Session", FakeSession),
+        ):
+            FakeSession.instances = []
+            with self.assertRaises(AudioUrlError) as ctx:
+                fetch_audio_url(
+                    "http://audio.example:18080/a.opus",
+                    "/tmp/never-written.opus",
+                    policy,
+                )
+        self.assertIn("169.254.169.254", str(ctx.exception))
+        self.assertEqual(FakeSession.instances, [])
+
+    def test_allow_private_ips_still_rejects_redirects_to_disallowed_targets(self):
+        # Arrange
+        infos = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("172.30.54.2", 18080))]
+        policy = _policy(allow_private_ips=True)
+        redirect_targets = (
+            "http://evil.example:18080/a.opus",
+            "http://127.0.0.1:18080/a.opus",
+            "http://169.254.169.254/latest/meta-data/",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "seg.opus")
+            for location in redirect_targets:
+                with self.subTest(location=location):
+                    session_cls = _fake_session(
+                        FakeResponse(
+                            status_code=302,
+                            is_redirect=True,
+                            headers={"Location": location},
+                        )
+                    )
+
+                    # Act & Assert
+                    with (
+                        patch("audio_url.socket.getaddrinfo", return_value=infos),
+                        patch("audio_url.requests.Session", session_cls),
+                    ):
+                        with self.assertRaises(AudioUrlError) as ctx:
+                            fetch_audio_url(
+                                "http://audio.example:18080/a.opus", dest, policy
+                            )
+                    self.assertIn("禁止", str(ctx.exception))
+                    self.assertFalse(os.path.exists(dest))
+                    self.assertEqual(len(FakeSession.instances), 1)
+                    self.assertEqual(len(FakeSession.instances[0].get_calls), 1)
+                    _, kwargs = FakeSession.instances[0].get_calls[0]
+                    self.assertFalse(kwargs["allow_redirects"])
+
 
 class PinnedConnectionTests(unittest.TestCase):
     def test_https_connection_uses_validated_ip_but_keeps_hostname_for_sni(self):
@@ -287,6 +462,27 @@ class PinnedConnectionTests(unittest.TestCase):
         self.assertIs(sock, fake_sock)
         self.assertEqual(connection.host, "audio.example")
         self.assertEqual(connect.call_args.args[0], "93.184.216.34")
+        self.assertEqual(connect.call_args.args[1], 443)
+        getaddrinfo.assert_not_called()
+
+    def test_https_connection_uses_validated_private_ip_and_keeps_original_hostname_for_sni(self):
+        # Arrange
+        origin_host = "u211364-example.westd.seetacloud.com"
+        _, https_pool = audio_url._pinned_pool_classes(("172.30.54.2",))
+        connection = https_pool.ConnectionCls(host=origin_host, port=443)
+        fake_sock = object()
+
+        # Act
+        with (
+            patch.object(audio_url, "_connect_pinned_address", return_value=fake_sock) as connect,
+            patch("audio_url.socket.getaddrinfo") as getaddrinfo,
+        ):
+            sock = connection._new_conn()
+
+        # Assert
+        self.assertIs(sock, fake_sock)
+        self.assertEqual(connection.host, origin_host)
+        self.assertEqual(connect.call_args.args[0], "172.30.54.2")
         self.assertEqual(connect.call_args.args[1], 443)
         getaddrinfo.assert_not_called()
 
@@ -466,7 +662,7 @@ class FetchAudioUrlTests(unittest.TestCase):
         )
 
         started = time.monotonic()
-        with patch("audio_url._resolve_public_addresses", return_value=("127.0.0.1",)):
+        with patch("audio_url._resolve_allowed_addresses", return_value=("127.0.0.1",)):
             with self.assertRaises(AudioUrlError) as ctx:
                 fetch_audio_url(url, self.dest, policy)
         elapsed = time.monotonic() - started
@@ -508,7 +704,7 @@ class FetchAudioUrlTests(unittest.TestCase):
         )
 
         started = time.monotonic()
-        with patch("audio_url._resolve_public_addresses", return_value=("127.0.0.1",)):
+        with patch("audio_url._resolve_allowed_addresses", return_value=("127.0.0.1",)):
             with self.assertRaises(AudioUrlError) as ctx:
                 fetch_audio_url(url, self.dest, policy)
         elapsed = time.monotonic() - started
@@ -526,7 +722,7 @@ class FetchAudioUrlTests(unittest.TestCase):
 
         with (
             warnings.catch_warnings(),
-            patch("audio_url._resolve_public_addresses", return_value=("127.0.0.1",)),
+            patch("audio_url._resolve_allowed_addresses", return_value=("127.0.0.1",)),
             patch.object(requests.Session, "get", get_without_verify),
         ):
             warnings.simplefilter("ignore")

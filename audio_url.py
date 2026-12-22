@@ -3,7 +3,9 @@
 规则（对齐服务收链接 = 收一个服务端出网请求，必须收敛 SSRF 面）：
 
 1. 仅允许配置 origin 白名单（scheme + host + port）；白名单为空拒绝全部 `audio_url`。
-2. 拉取前 DNS 解析，拒绝私网 / 回环 / 链路本地 / 云元数据等非公网地址。
+2. 拉取前 DNS 解析，默认拒绝私网 / 回环 / 链路本地 / 云元数据等非公网地址；
+   显式启用 `AUDIO_URL_ALLOW_PRIVATE_IPS=true` 时，仅对已命中白名单的 origin 额外放行
+   RFC1918 / IPv6 ULA 私网地址，仍显式拒绝回环 / 链路本地 / 云元数据 / 多播 / 未指定 / 保留地址。
 3. 连接阶段固定连到已校验 IP，避免二次 DNS 解析被重绑定到内网；HTTPS 仍按原主机名做 SNI 与证书校验。
 4. 禁止重定向（`allow_redirects=False`），不自动跳转到白名单外目标。
 5. 显式 `trust_env=False`，不受环境代理变量干扰。
@@ -32,9 +34,16 @@ from urllib3.exceptions import ConnectTimeoutError, NewConnectionError
 DEFAULT_AUDIO_URL_TIMEOUT_SECONDS = 60
 DEFAULT_AUDIO_URL_TOTAL_TIMEOUT_SECONDS = 300
 DEFAULT_AUDIO_URL_MAX_BYTES = 32 * 1024 * 1024
+DEFAULT_AUDIO_URL_ALLOW_PRIVATE_IPS = False
 _CHUNK_SIZE = 64 * 1024
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 _URL_QUERY_PATTERN = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://[^\s?#]+)\?[^\s#]*")
+_RFC1918_IPV4_NETWORKS = (
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+)
+_ULA_IPV6_NETWORK = ipaddress.IPv6Network("fc00::/7")
 
 
 class AudioUrlError(ValueError):
@@ -49,11 +58,13 @@ class AudioUrlPolicy:
     timeout_seconds: int
     max_bytes: int
     total_timeout_seconds: int = DEFAULT_AUDIO_URL_TOTAL_TIMEOUT_SECONDS
+    allow_private_ips: bool = DEFAULT_AUDIO_URL_ALLOW_PRIVATE_IPS
 
     def describe(self) -> str:
         origins = ", ".join(self.allowed_origins) if self.allowed_origins else "(空：拒绝全部 audio_url)"
+        allow_private = "true" if self.allow_private_ips else "false"
         return (
-            f"AUDIO_URL 白名单={origins} 超时={self.timeout_seconds}s "
+            f"AUDIO_URL 白名单={origins} 允许私网IP={allow_private} 超时={self.timeout_seconds}s "
             f"总时长={self.total_timeout_seconds}s 最大字节={self.max_bytes}"
         )
 
@@ -103,24 +114,60 @@ def parse_allowed_origins(raw: str) -> tuple[tuple[str, ...], list[str]]:
     return tuple(origins), problems
 
 
-def is_public_ip(address: str) -> bool:
-    """地址是否属于可出网拉取的公网 IP（拒绝私网/回环/链路本地/保留/多播）。"""
+def _parse_ip_address(address: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
     try:
         ip = ipaddress.ip_address(address.split("%", 1)[0])
     except ValueError:
-        return False
+        return None
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
-    if (
-        ip.is_private
-        or ip.is_loopback
+        return ip.ipv4_mapped
+    return ip
+
+
+def _is_forbidden_special_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """始终禁止的特殊地址：回环、链路本地（含云元数据）、多播、保留、未指定。"""
+    return (
+        ip.is_loopback
         or ip.is_link_local
         or ip.is_multicast
         or ip.is_reserved
         or ip.is_unspecified
-    ):
+    )
+
+
+def _is_private_rfc_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """是否为 RFC1918 IPv4 私网或 RFC4193 IPv6 ULA 地址，且显式排除所有特殊地址。"""
+    if _is_forbidden_special_ip(ip) or not ip.is_private:
+        return False
+    if isinstance(ip, ipaddress.IPv4Address):
+        return any(ip in network for network in _RFC1918_IPV4_NETWORKS)
+    return ip in _ULA_IPV6_NETWORK
+
+
+def is_public_ip(address: str) -> bool:
+    """地址是否属于可出网拉取的公网 IP（拒绝私网/回环/链路本地/保留/多播）。"""
+    ip = _parse_ip_address(address)
+    if ip is None:
+        return False
+    if ip.is_private or _is_forbidden_special_ip(ip):
         return False
     return ip.is_global
+
+
+def is_allowed_ip(address: str, *, allow_private_ips: bool = False) -> bool:
+    """地址是否满足当前拉取策略。
+
+    默认仅放行公网 IP；`allow_private_ips=True` 时额外放行 RFC1918 / IPv6 ULA 私网地址，
+    但显式继续拒绝回环、链路本地（含云元数据）、多播、未指定与保留地址。
+    """
+    if is_public_ip(address):
+        return True
+    if not allow_private_ips:
+        return False
+    ip = _parse_ip_address(address)
+    if ip is None:
+        return False
+    return _is_private_rfc_ip(ip)
 
 
 def validate_target_url(url: str, policy: AudioUrlPolicy) -> tuple[str, str, int]:
@@ -149,7 +196,12 @@ def validate_target_url(url: str, policy: AudioUrlPolicy) -> tuple[str, str, int
     return raw, host, port
 
 
-def _resolve_public_addresses(host: str, port: int) -> tuple[str, ...]:
+def _resolve_allowed_addresses(
+    host: str,
+    port: int,
+    *,
+    allow_private_ips: bool = False,
+) -> tuple[str, ...]:
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError as error:
@@ -161,8 +213,16 @@ def _resolve_public_addresses(host: str, port: int) -> tuple[str, ...]:
             addresses.append(address)
     if not addresses:
         raise AudioUrlError(f"audio_url 主机未解析出地址: {host}")
-    blocked = [address for address in addresses if not is_public_ip(address)]
+    blocked = [
+        address
+        for address in addresses
+        if not is_allowed_ip(address, allow_private_ips=allow_private_ips)
+    ]
     if blocked:
+        if allow_private_ips:
+            raise AudioUrlError(
+                f"拒绝拉取受限地址（仅允许公网或 RFC1918/ULA 私网）: {host} -> {', '.join(blocked)}"
+            )
         raise AudioUrlError(
             f"拒绝拉取非公网地址: {host} -> {', '.join(blocked)}"
         )
@@ -433,7 +493,11 @@ def fetch_audio_url(url: str, dest_path: str, policy: AudioUrlPolicy) -> int:
     """
     deadline = time.monotonic() + policy.total_timeout_seconds
     target, host, port = validate_target_url(url, policy)
-    addresses = _resolve_public_addresses(host, port)
+    addresses = _resolve_allowed_addresses(
+        host,
+        port,
+        allow_private_ips=policy.allow_private_ips,
+    )
     total_timeout_message = (
         f"audio_url 下载总时长超过上限（{policy.total_timeout_seconds}s）"
     )
