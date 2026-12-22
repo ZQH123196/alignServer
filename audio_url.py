@@ -217,7 +217,12 @@ def _connect_pinned_address(
 
 
 class _DownloadDeadlineGuard:
-    """总时长截止看门狗：到点关闭已注册 socket，打断响应头 / chunk 读取内部的阻塞。"""
+    """总时长截止看门狗：到点 shutdown 已注册 socket 的 dup 句柄，打断阻塞读写。
+
+    注册的是原始 socket 的 dup：TLS wrap 会 detach 原 socket 对象但在同 fd 上建立
+    SSLSocket，直接持有原对象会失效；dup 与被 wrap 的 socket 共享底层连接，
+    shutdown dup 即可打断 TLS 握手、响应头与 chunk 读取内部的阻塞。
+    """
 
     def __init__(self, deadline: float):
         self._deadline = deadline
@@ -242,17 +247,33 @@ class _DownloadDeadlineGuard:
         return max(0.0, self._deadline - time.monotonic())
 
     def register(self, sock: socket.socket) -> None:
+        try:
+            watched = sock.dup()
+        except OSError:
+            return
         with self._lock:
-            self._sockets.add(sock)
-            expired = self._expired
+            if self._stopped:
+                stopped = True
+                expired = False
+            else:
+                self._sockets.add(watched)
+                stopped = False
+                expired = self._expired
+        if stopped:
+            self._close_socket(watched)
+            return
         if expired:
-            self._shutdown_socket(sock)
+            self._shutdown_socket(watched)
 
     def stop(self) -> None:
         with self._lock:
             self._stopped = True
+            sockets = tuple(self._sockets)
+            self._sockets.clear()
         self._stop_event.set()
         self._thread.join()
+        for sock in sockets:
+            self._close_socket(sock)
 
     def _run(self) -> None:
         while True:
@@ -266,19 +287,24 @@ class _DownloadDeadlineGuard:
                 return
             self._expired = True
             sockets = tuple(self._sockets)
+            self._sockets.clear()
         for sock in sockets:
             self._shutdown_socket(sock)
 
     @staticmethod
-    def _shutdown_socket(sock: socket.socket) -> None:
-        try:
-            sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
+    def _close_socket(sock: socket.socket) -> None:
         try:
             sock.close()
         except OSError:
             pass
+
+    @classmethod
+    def _shutdown_socket(cls, sock: socket.socket) -> None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        cls._close_socket(sock)
 
 
 class _PinnedAddressMixin:

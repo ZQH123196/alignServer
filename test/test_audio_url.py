@@ -3,10 +3,12 @@
 import http.server
 import os
 import socket
+import ssl
 import tempfile
 import threading
 import time
 import unittest
+import warnings
 from unittest.mock import patch
 
 import audio_url
@@ -39,6 +41,69 @@ def _policy(
 
 
 PUBLIC_INFO = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 18080))]
+
+# 本地 TLS 测试自签证书（CN/SAN=127.0.0.1，有效期 100 年），仅用于测试。
+_TLS_CERT_PEM = """-----BEGIN CERTIFICATE-----
+MIIDHDCCAgSgAwIBAgIUQQaivqAmZffeecnljhzK7ITunq4wDQYJKoZIhvcNAQEL
+BQAwFDESMBAGA1UEAwwJMTI3LjAuMC4xMCAXDTI2MTIyMjA0NDcxOFoYDzIxMjYx
+MTI4MDQ0NzE4WjAUMRIwEAYDVQQDDAkxMjcuMC4wLjEwggEiMA0GCSqGSIb3DQEB
+AQUAA4IBDwAwggEKAoIBAQCjmJ2FuMfgpugLhjg6WTdCJ32Ynkn/iL++kFZpuIMd
+z6uahpkOg/m+uk0MozyyeXzR2cT2taZVrcVsLC6j1QJXrUKjT0vSjEJlgmzOQK4Z
+5a0Y5ynMVv2z1aKQstnuUfaq2xIufpiq4NkwRTAgn4KPoHnMMfxixdTBdsdKZLWW
+RKMF2TC8jp4cLC7DZNgPXT8t1KX4hF440MevFPeERnkcPvzwv+W42Tlqw+49Zqz2
+0uWHBMx4DmURLAhwF1TzOebAmKilBx2O1jqAJ89T0kSWAUoHdOzWp5s9gP0UihMi
+a/iyLl8sMl5S41YIJqrKSnQzK4+kfo+urzHJLCsCac5tAgMBAAGjZDBiMB0GA1Ud
+DgQWBBQfrXU854BNOrfysCu0Oj1s6CcHgDAfBgNVHSMEGDAWgBQfrXU854BNOrfy
+sCu0Oj1s6CcHgDAPBgNVHRMBAf8EBTADAQH/MA8GA1UdEQQIMAaHBH8AAAEwDQYJ
+KoZIhvcNAQELBQADggEBAACSLLOtrvm1jECLNVn0hoi/1n+dU/qdPDKxc96x3W8N
+nsx1U3Y2C0paRZyxxvSmnw2lfnebxsrqfZO2T2YSRQyU8YyhztUFk9K3l10ulxWX
+yx/XmoNaw8SI4F2ekdfgv9qtI7LnEaYYUjcbz9ELWkbel7mYTG9I8F41g1KjiEJo
+cxf9CZk06yEL7CeDzYBK4LfiOYV8AgPaAZsXXhxaBS93IaEJl6ILKJcegMhwFD4P
+JXL+e+N3bvWnF2589DIbHgdx6dZNLErvYOopid10JwW4xehPHJknwSquHlrO7rG6
+ZiDdfV/Eus4hn+R/YG3afzqaIQEXmZedRqNYzLP9rtM=
+-----END CERTIFICATE-----"""
+
+_TLS_KEY_PEM = """-----BEGIN PRIVATE KEY-----
+MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCjmJ2FuMfgpugL
+hjg6WTdCJ32Ynkn/iL++kFZpuIMdz6uahpkOg/m+uk0MozyyeXzR2cT2taZVrcVs
+LC6j1QJXrUKjT0vSjEJlgmzOQK4Z5a0Y5ynMVv2z1aKQstnuUfaq2xIufpiq4Nkw
+RTAgn4KPoHnMMfxixdTBdsdKZLWWRKMF2TC8jp4cLC7DZNgPXT8t1KX4hF440Mev
+FPeERnkcPvzwv+W42Tlqw+49Zqz20uWHBMx4DmURLAhwF1TzOebAmKilBx2O1jqA
+J89T0kSWAUoHdOzWp5s9gP0UihMia/iyLl8sMl5S41YIJqrKSnQzK4+kfo+urzHJ
+LCsCac5tAgMBAAECggEAC89k28ui/lL+SyAFkiIbrPZt3jqFzAvtZQ6ay7y1a82w
+rTyh8wbQXOuqdqBC2FLl5xO0tjzB2nXrhoDKsyrEUFu32lNLUtKrqRQD0oCf26Bq
+4R0wYB84PHx5Omn29U9Md+QjHrZ77fttInYe4H6zbbafjwAIINdNodPMf6Xf6A5E
+btttP+wjG1RB6jxUsI0BDjOdbQ1Yipeg+7X/ZYsw0/ovwtaYwH/hbjZGCAxypA05
+W99RDr11t9XP+hVy94u3fAqi8jzfiClZPVwUtPJbMqFrka/9vXVkYO5qcDqNvpl4
+clQ0EzwPbS2vwL5n8xpuMiyknCv6GwNVHKeHUeTK/wKBgQDfiIu9GMmUZ6knx/J2
+5guHDrGgUEbSk+5Glt3ILcqqVmyxsZvgwqWSLTGJr1NpDs3QCNLiKrIWVHHHB2SI
+4bG+76t/dzuRikY3AoayAay7YMFuoZvK4vfntxLerHYThXDrgGGcM9e7eSOMos+l
+06ZC8hzpVys6GJlDTpy4SITxqwKBgQC7W3lK4GVvK71szqYoOhCHozny0XBd+F2+
+OoyHB1gVoPaWnpjfXA4oyoiTqq6hOhDbiWUmyMYciz4zvjRANt3IJV3MiqW6Xpta
+2RDRzQZ/GWv/1/hrtJ+z54gGsJpfDb3lhCeyitRdQM2dhqmiP+TPSunwaiuKPDIL
+KEniD2hYRwKBgBqREvKVeJe/vjXxKJsC+knB8FB6WgB6/m27Tn6VGqol/WMdFcaf
+u6fk4SdZBBPPY5ye/9lLc8D9pkweT8+I62Qi/gH3PMguY+vzy+hqFIpslHC+mlKB
+qS8L7h0y6BGn4WTL7E3xR2mLmzMCwqUVw4PfXJpK9uM/uy9pr2yjidFjAoGAP2B1
+CjAX/+Ai5qCMskTZ/JfpbUsNoKv4QfYaPT7tu/tEDrU9byj7nS7Nvm3ZPq6erzSt
+4828vkEX3Hb1w9cLdL23Gg64eu+vy65rsxyQmwPldZj/7qcd8sRaTjEFNyw11WK7
+7vhpV9Yo96Vq0niclMZ5lhrD+bHdF8scGv0tRdcCgYEAtr5YnYzlKzDNWiYztlyK
+TSqU5jph3WaFZBlp45V0bus++lVx1Puf5xXJWMpfrr2HlxV8nL+Eo4SOpjF3HaLZ
+mT98SiLsa5xZPPEkQ/Y5yU5P7gHMXldIVYAVWYxfF4ZHo4RhfIlzFMbNSlGLJYjT
+qKZPYKK2dgQSRR7DwmXa5uA=
+-----END PRIVATE KEY-----"""
+
+
+def _server_ssl_context() -> ssl.SSLContext:
+    with tempfile.TemporaryDirectory() as tmp:
+        cert_path = os.path.join(tmp, "cert.pem")
+        key_path = os.path.join(tmp, "key.pem")
+        with open(cert_path, "w", encoding="utf-8") as cert_file:
+            cert_file.write(_TLS_CERT_PEM)
+        with open(key_path, "w", encoding="utf-8") as key_file:
+            key_file.write(_TLS_KEY_PEM)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(certfile=cert_path, keyfile=key_path)
+    return context
 
 
 class _SlowDripHandler(http.server.BaseHTTPRequestHandler):
@@ -450,6 +515,148 @@ class FetchAudioUrlTests(unittest.TestCase):
 
         self.assertIn("总时长", str(ctx.exception))
         self.assertLess(elapsed, 2.5)
+        self.assertFalse(os.path.exists(self.dest))
+
+    def _fetch_tls_without_verify(self, url, policy):
+        original_get = requests.Session.get
+
+        def get_without_verify(session, request_url, **kwargs):
+            kwargs.setdefault("verify", False)
+            return original_get(session, request_url, **kwargs)
+
+        with (
+            warnings.catch_warnings(),
+            patch("audio_url._resolve_public_addresses", return_value=("127.0.0.1",)),
+            patch.object(requests.Session, "get", get_without_verify),
+        ):
+            warnings.simplefilter("ignore")
+            fetch_audio_url(url, self.dest, policy)
+
+    def _tls_policy(self, port):
+        return _policy(
+            origins=(f"https://127.0.0.1:{port}",),
+            timeout=5,
+            total_timeout=1,
+            max_bytes=1_000_000,
+        )
+
+    def test_total_duration_limit_interrupts_tls_handshake_stall(self):
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        release = threading.Event()
+
+        def serve():
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                return
+            with conn:
+                release.wait(3.0)
+
+        threading.Thread(target=serve, daemon=True).start()
+        self.addCleanup(listener.close)
+        self.addCleanup(release.set)
+        url = f"https://127.0.0.1:{port}/slow.opus"
+
+        started = time.monotonic()
+        with self.assertRaises(AudioUrlError) as ctx:
+            self._fetch_tls_without_verify(url, self._tls_policy(port))
+        elapsed = time.monotonic() - started
+
+        self.assertIn("总时长", str(ctx.exception))
+        self.assertLess(elapsed, 2.5)
+        self.assertFalse(os.path.exists(self.dest))
+
+    def test_total_duration_limit_interrupts_https_slow_headers(self):
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        release = threading.Event()
+        context = _server_ssl_context()
+
+        def serve():
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                return
+            try:
+                tls_conn = context.wrap_socket(conn, server_side=True)
+            except (OSError, ssl.SSLError):
+                conn.close()
+                return
+            with tls_conn:
+                try:
+                    tls_conn.recv(4096)
+                except (OSError, ssl.SSLError):
+                    pass
+                release.wait(3.0)
+
+        threading.Thread(target=serve, daemon=True).start()
+        self.addCleanup(listener.close)
+        self.addCleanup(release.set)
+        url = f"https://127.0.0.1:{port}/slow.opus"
+
+        started = time.monotonic()
+        with self.assertRaises(AudioUrlError) as ctx:
+            self._fetch_tls_without_verify(url, self._tls_policy(port))
+        elapsed = time.monotonic() - started
+
+        self.assertIn("总时长", str(ctx.exception))
+        self.assertLess(elapsed, 2.5)
+        self.assertFalse(os.path.exists(self.dest))
+
+    def test_total_duration_limit_interrupts_https_slow_drip(self):
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        context = _server_ssl_context()
+
+        def serve():
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                return
+            try:
+                tls_conn = context.wrap_socket(conn, server_side=True)
+            except (OSError, ssl.SSLError):
+                conn.close()
+                return
+            with tls_conn:
+                try:
+                    tls_conn.recv(4096)
+                    tls_conn.sendall(
+                        b"HTTP/1.1 200 OK\r\n"
+                        b"Content-Length: 100000\r\n"
+                        b"Connection: close\r\n\r\n"
+                    )
+                except (OSError, ssl.SSLError):
+                    return
+                end_time = time.monotonic() + 5.0
+                while time.monotonic() < end_time:
+                    try:
+                        tls_conn.sendall(b"x")
+                    except (BrokenPipeError, ConnectionResetError, OSError, ssl.SSLError):
+                        return
+                    time.sleep(0.2)
+
+        threading.Thread(target=serve, daemon=True).start()
+        self.addCleanup(listener.close)
+        url = f"https://127.0.0.1:{port}/slow.opus"
+
+        started = time.monotonic()
+        with self.assertRaises(AudioUrlError) as ctx:
+            self._fetch_tls_without_verify(url, self._tls_policy(port))
+        elapsed = time.monotonic() - started
+
+        self.assertIn("总时长", str(ctx.exception))
+        self.assertLess(elapsed, 3.0)
         self.assertFalse(os.path.exists(self.dest))
 
     def test_network_error_does_not_leak_query_string(self):
