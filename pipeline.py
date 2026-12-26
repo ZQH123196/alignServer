@@ -25,6 +25,7 @@ from fa_timestamp_validation import (
     validate_absolute_timestamps,
     validate_fa_timestamps_in_chunk,
 )
+from fa_word_rebuild import rebuild_words_from_ground_truth
 
 # 共享 main.py 的并发可视化日志（log/register/mark_*）—— 任务执行过程打印时
 # 会自动附上时间戳、级别、req_id 与"当前任务队列快照"，方便实时看到并行任务与各自处理的文件。
@@ -1446,43 +1447,15 @@ class LongAudioAlignPipeline:
         用 ground_truth（原文切片，含标点/换行）重建 word 列表，
         使返回的 word 文本与原文同源，时间戳取自 FA 对齐结果。
 
-        FA 返回的 fa_words 只含有效内容（标点无对齐时间戳），
-        按顺序与 ground_truth 的有效 token 一一对应：
-          - 中文：有效 token = 单个有效字符（汉字/字母/数字）
-          - 英文：有效 token = 连续有效字母数字组成的词
+        切分与时间戳映射统一由 `fa_word_rebuild.rebuild_words_from_ground_truth`
+        实现：空白分词语言严格镜像 Qwen3-ForcedAligner 的 tokenize_space_lang
+        （含撇号缩写/所有格、连字符与无空格破折号、数字符号、CJK 混排），
+        避免按序号硬套导致后续词时间戳整体前移、段尾落成零时长。
         非有效 token（标点/换行/空白）继承前一个有效 token 的 end_time
         （开头无前驱时 start=end=0）。
         这样 word 文本拼接严格等于 ground_truth，与 originalText 同源。
         """
-        uses_character_tokens = self._uses_character_tokens(lang)
-        if uses_character_tokens:
-            # CJK languages without reliable whitespace tokenization: one
-            # Unicode letter/number per aligned token.
-            tokens = list(ground_truth)
-            def is_valid_token(tok):
-                return bool(tok) and self._is_text_character(tok)
-        else:
-            # Whitespace-delimited languages, including Cyrillic and Hangul.
-            tokens = re.findall(r'\w+|[^\w]', ground_truth, re.UNICODE)
-            def is_valid_token(tok):
-                return bool(tok) and self._is_text_character(tok[0])
-
-        rebuilt = []
-        fa_idx = 0
-        prev_end = 0.0
-        for tok in tokens:
-            if is_valid_token(tok) and fa_idx < len(fa_words):
-                w = fa_words[fa_idx]
-                fa_idx += 1
-                start = w.start_time
-                end = w.end_time
-                prev_end = end
-            else:
-                start = prev_end
-                end = prev_end
-            rebuilt.append({"text": tok, "start": start, "end": end})
-
-        return rebuilt
+        return rebuild_words_from_ground_truth(ground_truth, fa_words, lang)
 
     def _generate_diff_report(self, clean_reference, final_result, lang="zh"):
         norm_ref = self._normalize_text(clean_reference, lang)
