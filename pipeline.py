@@ -2009,14 +2009,13 @@ class LongAudioAlignPipeline:
     def process_audio_fa_only(self, audio_path, reference_text, language_code=None, req_id="Unknown"):
         """纯透传：整段音频与整章文本各一份，原样交给 FA。
 
-        本路径不跑 VAD、不推文本边界、不做候选搜索。信的边界是调用方给的，
-        即「这段音频就是这段文本的朗读」。音频超过 FA_MAX_AUDIO_SEC 时直接拒绝，
-        不做切块降级。
+        本路径不跑 VAD、不推文本边界、不做候选搜索，也不做任何文本清洗：
+        `reference_text` 保留换行与全部原始空白，原样送入 FA 对齐与词流重建。
+        只校验输入非纯空。音频超过 FA_MAX_AUDIO_SEC 时直接拒绝，不做切块降级。
         """
         pipeline_start_time = time.time()
         run_lang = language_code if language_code else self.config["language"]
-        clean_reference_text = re.sub(r'[ \t\r\f\v]+', ' ', reference_text).strip()
-        if not clean_reference_text:
+        if not reference_text or not reference_text.strip():
             raise ValueError("纯 ForcedAligner 模式要求 prompt 不能为空。")
 
         try:
@@ -2041,7 +2040,7 @@ class LongAudioAlignPipeline:
         with self.fa_lock:
             fa_res = self.fa_model.align(
                 audio=[(wav.numpy(), sample_rate)],
-                text=[clean_reference_text],
+                text=[reference_text],
                 language=run_lang,
             )[0]
         self._assert_fa_timestamps_in_chunk(
@@ -2056,7 +2055,7 @@ class LongAudioAlignPipeline:
             "language": run_lang,
             "duration": round(total_audio_duration, 2),
             "report": {},
-            "text": clean_reference_text,
+            "text": reference_text,
             "words": [],
         }
         # rebuild 用压平后的一份；健康度评分仍用 FA 原始输出，评的是模型本身。
@@ -2070,7 +2069,7 @@ class LongAudioAlignPipeline:
                 req_id=req_id,
             )
         rebuilt_words = self._rebuild_words_from_ground_truth(
-            clean_reference_text,
+            reference_text,
             disjoint_fa_res,
             run_lang,
         )
@@ -2085,7 +2084,7 @@ class LongAudioAlignPipeline:
 
         self._validate_subtitle_timestamps(verbose_json["words"], req_id=req_id)
         verbose_json["report"] = self._generate_diff_report(
-            clean_reference_text,
+            reference_text,
             verbose_json["text"],
             run_lang,
         )
@@ -2105,7 +2104,7 @@ class LongAudioAlignPipeline:
             # 本路径没有任何健康度阈值比对，FA-health 只作参考，不代表「通过了某个门槛」。
             f"执行状态     : ✅ 已完成 (FA-health 参考值: {global_fa_score:.3f})",
             "透传模式     : 整段音频 1 份 -> 整章文本 1 份（不切块）",
-            f"字符匹配     : 原文={len(clean_reference_text)}字 | 对齐={len(verbose_json['words'])}词条",
+            f"字符匹配     : 原文={len(reference_text)}字 | 对齐={len(verbose_json['words'])}词条",
             f"音频时长     : {total_audio_duration:.2f}s",
             f"流水线耗时   : {total_pipeline_time:.2f}s",
             f"RTF          : {total_pipeline_time / total_audio_duration:.3f}",

@@ -1,12 +1,11 @@
-"""对齐侧归一化判据（2026-10-18 第 8 章复读事故的配套改动）。
+"""对齐侧热词匹配归一化判据。
 
-事故链路：TTS 把 `〖〖` 之类不可发音字符原样送进 MOSS-TTS-v1.5，模型念出噪声音节；
-而对齐侧 `norm_for_match` 只看「不是 P/S 类就保留」，`C` 组（零宽空格、BOM）会留在
-参考文本里，与实送文本不一致。
+本文件只锁 `cloud_hotword` 内部的 ASR 锚点比对规则，是 alignServer 自己的
+本地行为约定，不依赖也不约束任何外部仓库的文本清洗白名单。
 
 本文件锁三件事：
-1. 归一化只保留 `L`/`N`/`M` 三类 —— 不可见字符不再凭空进参考文本；
-2. 全角字母数字先转半角再匹配，与 server 端 `normalizeFullwidthAlnum` 逐字同源；
+1. 归一化只保留 `L`/`N`/`M` 三类 —— 不可见字符不进入匹配流；
+2. 全角字母数字按 1:1 折成半角再匹配，使参考文本与 ASR 转写同形可比；
 3. 标点仍然全部删除，且不做任何读音替换（替换会让 ASR 多出参考文本没有的字）。
 """
 
@@ -32,7 +31,7 @@ from cloud_hotword import (  # noqa: E402
 
 
 def test_panel_brackets_are_not_matchable() -> None:
-    # 对齐侧本来就删 P/S 类；这里锁住 `〖〗` 确实属于 P 类
+    # 热词匹配流本来就删 P/S 类；这里锁住 `〖〗` 确实属于 P 类
     for ch in "〖〗【】〔〕〈〉《》「」『』":
         assert not _is_match_char(ch), ch
 
@@ -54,8 +53,8 @@ def test_norm_drops_invisible_and_punctuation() -> None:
     assert norm_for_match("甲\u200b乙\ufeff丙。", "zh") == "甲乙丙"
 
 
-def test_norm_keeps_halfwidth_alnum_only() -> None:
-    # 全角字母数字转半角；全角标点仍然删除
+def test_norm_normalizes_fullwidth_alnum_to_halfwidth() -> None:
+    # 全角字母数字转半角参与匹配；全角标点仍然删除
     assert norm_for_match("ＡＢＣ１２３，ｄｅｆ", "zh") == "abc123def"
 
 

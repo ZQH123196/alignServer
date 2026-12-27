@@ -27,7 +27,7 @@ clean_token 剔除的符号都按原样输出），使输出 token 拼接严格�
 
 import unicodedata
 
-from language_maps import uses_character_tokens
+from language_maps import is_chinese_language, uses_character_tokens
 
 
 def _is_text_character(ch: str) -> bool:
@@ -134,13 +134,16 @@ def tokenize_space_lang(text: str):
 def rebuild_words_from_ground_truth(ground_truth, fa_words, lang="zh"):
     """用原文切片重建 word 列表，时间戳取自 FA 对齐结果。
 
-    - 逐字符语言（CJK 等）：有效 token = 单个可发音字符，保持原有行为。
-    - 空白分词语言：有效 token 与 Qwen3-ForcedAligner 的有效词切分一一对应。
+    - 中文/粤语与空白分词语言：FA 的 `encode_timestamp` 都走
+      `tokenize_space_lang`（中文汉字逐字、连续拉丁字母/数字连写），故统一按
+      `iter_space_lang_pieces` 切分，与 FA 实际有效词列表一一对应。
+    - 日文/韩文：FA 各自使用 nagisa/soynlp 词法器，本模块保持按字符重建的
+      既有行为。
     非有效 token（标点/空白/被 FA 剔除的字符）继承前一个有效 token 的 end
     （开头无前驱时 start=end=0）。FA 词提前耗尽时剩余有效 token 仍保持
     原有降级行为（继承 prev_end 的零时长），由下游校验判定。
     """
-    if uses_character_tokens(lang):
+    if uses_character_tokens(lang) and not is_chinese_language(lang):
         pieces = (
             (ch, ch if _is_text_character(ch) else None)
             for ch in ground_truth

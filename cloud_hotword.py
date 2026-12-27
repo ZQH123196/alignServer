@@ -190,19 +190,16 @@ EN_TENS = {"twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60, "s
 EN_SCALES = {"hundred": 100, "thousand": 1000, "million": 1000000, "billion": 1000000000}
 
 def _is_match_char(ch):
-    """参与匹配的字符：字母、数字、组合标记。
+    """云端热词锚点比对参与匹配的字符：字母、数字、组合标记。
 
-    与 server 端 TTS 白名单同源（`apps/server/src/shared/utils/text-normalize.ts` 的
-    `isAllowedTtsChar`）：TTS 那份额外保留若干标点，而标点在这里必须删（ASR 不转写停顿）。
-    除此之外两侧保留集逐类别相同 —— 因此 TTS 删掉的字符，这里一定也删。
+    只服务于 `cloud_hotword` 内部的 ASR 转写与参考文本比对：标点/符号/空白在匹配流里
+    一律剔除（ASR 不转写停顿），也不与任何外部仓库的字符白名单保持同步。
 
     不能写成「非标点即保留」：那样会漏掉 `C` 组（零宽空格、BOM、控制符），
     它们是不可见字符，留在归一化结果里就是凭空的参考字。
 
-    版本偏差（已知、可接受）：`unicodedata` 的 Unicode 版本可能落后于 Node 的 ICU
-    （本机 Python 15.0 / Node 17.0）。新版本才分配的生僻码位在这里是 `Cn`，会被删；
-    TTS 侧按新版本认成字母、会保留。影响面是每出现一次差一个字。
-    CJK 扩展 I（U+2EBF0 起）正是这一类：它是汉字，但 Python 15 判 `Cn`。
+    已知限制：Unicode 类别判定依赖本机 `unicodedata` 版本，新版本才分配的码位在本机
+    会被判成 `Cn` 并剔除（如 CJK 扩展 I U+2EBF0 起）。
     """
     return unicodedata.category(ch)[0] in ("L", "N", "M")
 
@@ -213,9 +210,9 @@ _FULLWIDTH_ALNUM_OFFSET = 0xFEE0
 def _halfwidth_alnum(ch):
     """全角字母数字 -> 半角；全角空格 -> 半角空格。标点一律不动。
 
-    必须与 server 端 `normalizeFullwidthAlnum` 逐字相同：TTS 把 `Ａ` 转成 `A` 送合成，
-    参考文本若仍是 `Ａ`，`Ａ`.lower() 得到 `ａ` 而 `A`.lower() 得到 `a`，逐字不等。
-    映射是 1:1，不改变长度，`norm_for_match_with_map` 的下标映射不受影响。
+    热词锚点比对时参考文本与 ASR 转写需要按同一形态比较，全角 `Ａ` 与半角 `A`
+    统一折成半角 `A` 参与匹配。映射是 1:1，不改变长度，`norm_for_match_with_map`
+    的下标映射不受影响。
     """
     cp = ord(ch)
     if 0xFF10 <= cp <= 0xFF19 or 0xFF21 <= cp <= 0xFF3A or 0xFF41 <= cp <= 0xFF5A:
