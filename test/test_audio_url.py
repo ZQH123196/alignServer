@@ -183,6 +183,12 @@ def _fake_session(response: FakeResponse | Exception):
     return Session
 
 
+class _DnsCacheIsolatedTestCase(unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        audio_url.clear_dns_cache()
+
+
 class OriginParsingTests(unittest.TestCase):
     def test_canonicalizes_default_ports_and_dedupes(self):
         origins, problems = parse_allowed_origins(
@@ -232,7 +238,7 @@ class TargetValidationTests(unittest.TestCase):
         self.assertEqual((host, port), ("audio.example", 18080))
 
 
-class PublicIpTests(unittest.TestCase):
+class PublicIpTests(_DnsCacheIsolatedTestCase):
     def test_public_addresses_allowed(self):
         for address in ("93.184.216.34", "8.8.8.8", "2606:2800:220:1:248:1893:25c8:1946"):
             self.assertTrue(is_public_ip(address), address)
@@ -303,6 +309,7 @@ class PublicIpTests(unittest.TestCase):
             dest = os.path.join(tmp, "seg.opus")
             for ip, family in cases:
                 with self.subTest(ip=ip):
+                    audio_url.clear_dns_cache()
                     infos = [(family, socket.SOCK_STREAM, 6, "", (ip, 18080))]
                     session_cls = _fake_session(FakeResponse(chunks=[b"OggS"]))
                     policy = _policy(allow_private_ips=True)
@@ -367,6 +374,7 @@ class PublicIpTests(unittest.TestCase):
         # Act & Assert
         for ip, family in forbidden:
             with self.subTest(ip=ip):
+                audio_url.clear_dns_cache()
                 self.assertFalse(is_allowed_ip(ip, allow_private_ips=True), ip)
                 infos = [(family, socket.SOCK_STREAM, 6, "", (ip, 18080))]
                 with (
@@ -534,6 +542,262 @@ class PinnedConnectionTests(unittest.TestCase):
         getaddrinfo.assert_not_called()
 
 
+class DnsCacheAndRetryTests(_DnsCacheIsolatedTestCase):
+    def test_concurrent_resolution_singleflight_calls_getaddrinfo_once(self):
+        started = threading.Event()
+        release = threading.Event()
+        calls_lock = threading.Lock()
+        calls = 0
+
+        def fake_getaddrinfo(*args, **kwargs):
+            nonlocal calls
+            with calls_lock:
+                calls += 1
+            started.set()
+            release.wait(5.0)
+            return PUBLIC_INFO
+
+        results = []
+        errors = []
+        results_lock = threading.Lock()
+
+        def worker():
+            try:
+                addresses = audio_url._resolve_allowed_addresses("audio.example", 18080)
+                with results_lock:
+                    results.append(addresses)
+            except BaseException as error:  # noqa: BLE001
+                with results_lock:
+                    errors.append(error)
+
+        with (
+            patch.dict(os.environ, {"AUDIO_URL_DNS_CACHE_TTL_SEC": "60"}),
+            patch("audio_url.socket.getaddrinfo", side_effect=fake_getaddrinfo),
+        ):
+            threads = [threading.Thread(target=worker) for _ in range(20)]
+            for thread in threads:
+                thread.start()
+            self.assertTrue(started.wait(2.0))
+            time.sleep(0.1)
+            release.set()
+            for thread in threads:
+                thread.join(5.0)
+                self.assertFalse(thread.is_alive())
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 20)
+        self.assertTrue(all(addresses == ("93.184.216.34",) for addresses in results))
+        self.assertEqual(calls, 1)
+
+    def test_cache_hits_within_ttl_and_refreshes_after_expiry(self):
+        clock = {"now": 100.0}
+        calls = 0
+
+        def fake_getaddrinfo(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return PUBLIC_INFO
+
+        with (
+            patch.dict(os.environ, {"AUDIO_URL_DNS_CACHE_TTL_SEC": "60"}),
+            patch("audio_url.time.monotonic", side_effect=lambda: clock["now"]),
+            patch("audio_url.socket.getaddrinfo", side_effect=fake_getaddrinfo),
+        ):
+            self.assertEqual(
+                audio_url._resolve_allowed_addresses("audio.example", 18080),
+                ("93.184.216.34",),
+            )
+            clock["now"] = 159.9
+            audio_url._resolve_allowed_addresses("audio.example", 18080)
+            self.assertEqual(calls, 1)
+
+            clock["now"] = 160.1
+            audio_url._resolve_allowed_addresses("audio.example", 18080)
+            self.assertEqual(calls, 2)
+
+            audio_url.clear_dns_cache()
+            audio_url._resolve_allowed_addresses("audio.example", 18080)
+            self.assertEqual(calls, 3)
+
+    def test_zero_ttl_disables_cache(self):
+        with (
+            patch.dict(os.environ, {"AUDIO_URL_DNS_CACHE_TTL_SEC": "0"}),
+            patch("audio_url.socket.getaddrinfo", return_value=PUBLIC_INFO) as getaddrinfo,
+        ):
+            audio_url._resolve_allowed_addresses("audio.example", 18080)
+            audio_url._resolve_allowed_addresses("audio.example", 18080)
+        self.assertEqual(getaddrinfo.call_count, 2)
+
+    def test_ip_literal_skips_getaddrinfo_but_still_checks_policy(self):
+        with patch("audio_url.socket.getaddrinfo") as getaddrinfo:
+            self.assertEqual(
+                audio_url._resolve_allowed_addresses("93.184.216.34", 18080),
+                ("93.184.216.34",),
+            )
+            getaddrinfo.assert_not_called()
+            with self.assertRaises(AudioUrlError) as ctx:
+                audio_url._resolve_allowed_addresses("127.0.0.1", 18080)
+            self.assertIn("非公网地址", str(ctx.exception))
+
+    def test_transient_dns_error_retries_with_backoff_and_self_heals(self):
+        transient = socket.gaierror(
+            socket.EAI_AGAIN, "Temporary failure in name resolution"
+        )
+        calls = {"count": 0}
+
+        def flaky(*args, **kwargs):
+            calls["count"] += 1
+            if calls["count"] <= 2:
+                raise transient
+            return PUBLIC_INFO
+
+        with (
+            patch.dict(os.environ, {"AUDIO_URL_DNS_CACHE_TTL_SEC": "0"}),
+            patch("audio_url.socket.getaddrinfo", side_effect=flaky) as getaddrinfo,
+            patch("audio_url.time.sleep") as sleep,
+        ):
+            self.assertEqual(
+                audio_url._resolve_allowed_addresses("audio.example", 18080),
+                ("93.184.216.34",),
+            )
+        self.assertEqual(getaddrinfo.call_count, 3)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [0.15, 0.35])
+
+    def test_exhausted_transient_retries_raise_and_failures_are_not_cached(self):
+        failure = socket.gaierror(
+            socket.EAI_AGAIN, "Temporary failure in name resolution"
+        )
+        with (
+            patch.dict(os.environ, {"AUDIO_URL_DNS_CACHE_TTL_SEC": "60"}),
+            patch("audio_url.time.monotonic", return_value=100.0),
+            patch("audio_url.time.sleep"),
+        ):
+            with patch(
+                "audio_url.socket.getaddrinfo", side_effect=failure
+            ) as failing:
+                with self.assertRaises(AudioUrlError) as ctx:
+                    audio_url._resolve_allowed_addresses("audio.example", 18080)
+            self.assertIn("主机解析失败", str(ctx.exception))
+            self.assertEqual(failing.call_count, 3)
+
+            with patch(
+                "audio_url.socket.getaddrinfo", return_value=PUBLIC_INFO
+            ) as succeeding:
+                self.assertEqual(
+                    audio_url._resolve_allowed_addresses("audio.example", 18080),
+                    ("93.184.216.34",),
+                )
+            self.assertEqual(succeeding.call_count, 1)
+
+    def test_permanent_dns_error_fails_fast_without_retry(self):
+        failure = socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+        with (
+            patch(
+                "audio_url.socket.getaddrinfo", side_effect=failure
+            ) as getaddrinfo,
+            patch("audio_url.time.sleep") as sleep,
+        ):
+            with self.assertRaises(AudioUrlError) as ctx:
+                audio_url._resolve_allowed_addresses("audio.example", 18080)
+        self.assertIn("主机解析失败", str(ctx.exception))
+        self.assertEqual(getaddrinfo.call_count, 1)
+        sleep.assert_not_called()
+
+    def test_retry_respects_resolution_deadline(self):
+        clock = {"now": 200.0}
+        sleep_calls = []
+
+        def fake_sleep(delay):
+            sleep_calls.append(delay)
+            clock["now"] += delay
+
+        failure = socket.gaierror(
+            socket.EAI_AGAIN, "Temporary failure in name resolution"
+        )
+        with (
+            patch("audio_url.time.monotonic", side_effect=lambda: clock["now"]),
+            patch("audio_url.time.sleep", side_effect=fake_sleep),
+            patch(
+                "audio_url.socket.getaddrinfo", side_effect=failure
+            ) as getaddrinfo,
+        ):
+            with self.assertRaises(AudioUrlError):
+                audio_url._resolve_allowed_addresses(
+                    "audio.example", 18080, deadline=200.2
+                )
+        self.assertEqual(getaddrinfo.call_count, 2)
+        self.assertEqual(sleep_calls, [0.15])
+        self.assertLessEqual(clock["now"], 200.2)
+
+    def test_singleflight_waiter_respects_deadline(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        def blocking_getaddrinfo(*args, **kwargs):
+            started.set()
+            release.wait(5.0)
+            return PUBLIC_INFO
+
+        def leader():
+            try:
+                audio_url._resolve_allowed_addresses("audio.example", 18080)
+            except BaseException:
+                pass
+
+        with (
+            patch.dict(os.environ, {"AUDIO_URL_DNS_CACHE_TTL_SEC": "0"}),
+            patch(
+                "audio_url.socket.getaddrinfo", side_effect=blocking_getaddrinfo
+            ),
+        ):
+            thread = threading.Thread(target=leader)
+            thread.start()
+            self.assertTrue(started.wait(2.0))
+            started_at = time.monotonic()
+            try:
+                with self.assertRaises(AudioUrlError):
+                    audio_url._resolve_allowed_addresses(
+                        "audio.example",
+                        18080,
+                        deadline=time.monotonic() + 0.05,
+                    )
+            finally:
+                release.set()
+                thread.join(5.0)
+        self.assertLess(time.monotonic() - started_at, 1.0)
+
+    def test_cache_revalidates_allow_private_ips_policy_on_every_call(self):
+        private_infos = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("172.30.54.2", 18080))
+        ]
+        with (
+            patch.dict(os.environ, {"AUDIO_URL_DNS_CACHE_TTL_SEC": "60"}),
+            patch(
+                "audio_url.socket.getaddrinfo", return_value=private_infos
+            ) as getaddrinfo,
+        ):
+            self.assertEqual(
+                audio_url._resolve_allowed_addresses(
+                    "audio.example", 18080, allow_private_ips=True
+                ),
+                ("172.30.54.2",),
+            )
+            self.assertEqual(getaddrinfo.call_count, 1)
+            with self.assertRaises(AudioUrlError) as ctx:
+                audio_url._resolve_allowed_addresses(
+                    "audio.example", 18080, allow_private_ips=False
+                )
+            self.assertIn("非公网地址", str(ctx.exception))
+            self.assertEqual(getaddrinfo.call_count, 1)
+            self.assertEqual(
+                audio_url._resolve_allowed_addresses(
+                    "audio.example", 18080, allow_private_ips=True
+                ),
+                ("172.30.54.2",),
+            )
+            self.assertEqual(getaddrinfo.call_count, 1)
+
+
 class RedactionTests(unittest.TestCase):
     def test_url_for_log_replaces_query_string(self):
         self.assertEqual(
@@ -553,8 +817,9 @@ class RedactionTests(unittest.TestCase):
         )
 
 
-class FetchAudioUrlTests(unittest.TestCase):
+class FetchAudioUrlTests(_DnsCacheIsolatedTestCase):
     def setUp(self):
+        super().setUp()
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.dest = os.path.join(self.tmp.name, "seg.opus")

@@ -3,8 +3,9 @@
 规则（对齐服务收链接 = 收一个服务端出网请求，必须收敛 SSRF 面）：
 
 1. 仅允许配置 origin 白名单（scheme + host + port）；白名单为空拒绝全部 `audio_url`。
-2. 拉取前 DNS 解析，默认拒绝私网 / 回环 / 链路本地 / 云元数据等非公网地址；
-   显式启用 `AUDIO_URL_ALLOW_PRIVATE_IPS=true` 时，仅对已命中白名单的 origin 额外放行
+2. 拉取前 DNS 解析（进程内短 TTL 缓存 + 同主机并发单飞合并 + 临时解析失败短退避重试），
+   默认拒绝私网 / 回环 / 链路本地 / 云元数据等非公网地址；显式启用
+   `AUDIO_URL_ALLOW_PRIVATE_IPS=true` 时，仅对已命中白名单的 origin 额外放行
    RFC1918 / IPv6 ULA 私网地址，仍显式拒绝回环 / 链路本地 / 云元数据 / 多播 / 未指定 / 保留地址。
 3. 连接阶段固定连到已校验 IP，避免二次 DNS 解析被重绑定到内网；HTTPS 仍按原主机名做 SNI 与证书校验。
 4. 禁止重定向（`allow_redirects=False`），不自动跳转到白名单外目标。
@@ -15,7 +16,9 @@
 
 from __future__ import annotations
 
+import errno
 import ipaddress
+import math
 import os
 import re
 import socket
@@ -35,6 +38,13 @@ DEFAULT_AUDIO_URL_TIMEOUT_SECONDS = 60
 DEFAULT_AUDIO_URL_TOTAL_TIMEOUT_SECONDS = 300
 DEFAULT_AUDIO_URL_MAX_BYTES = 32 * 1024 * 1024
 DEFAULT_AUDIO_URL_ALLOW_PRIVATE_IPS = False
+DEFAULT_AUDIO_URL_DNS_CACHE_TTL_SECONDS = 60.0
+_AUDIO_URL_DNS_CACHE_TTL_ENV = "AUDIO_URL_DNS_CACHE_TTL_SEC"
+_DNS_RETRY_BACKOFF_SECONDS = (0.15, 0.35)
+_DNS_TRANSIENT_ERRNOS = frozenset(
+    code for code in (getattr(errno, "EAGAIN", None), getattr(errno, "ETIMEDOUT", None))
+    if code is not None
+)
 _CHUNK_SIZE = 64 * 1024
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 _URL_QUERY_PATTERN = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://[^\s?#]+)\?[^\s#]*")
@@ -196,16 +206,74 @@ def validate_target_url(url: str, policy: AudioUrlPolicy) -> tuple[str, str, int
     return raw, host, port
 
 
-def _resolve_allowed_addresses(
-    host: str,
-    port: int,
-    *,
-    allow_private_ips: bool = False,
-) -> tuple[str, ...]:
+@dataclass
+class _DnsCacheEntry:
+    expires_at: float
+    addresses: tuple[str, ...]
+
+
+@dataclass
+class _DnsResolutionFlight:
+    event: threading.Event
+    addresses: tuple[str, ...] | None = None
+    error: BaseException | None = None
+
+
+_dns_cache_lock = threading.Lock()
+_dns_cache: dict[tuple[str, int], _DnsCacheEntry] = {}
+_dns_inflight: dict[tuple[str, int], _DnsResolutionFlight] = {}
+
+
+def clear_dns_cache() -> None:
+    """清空进程内 DNS 缓存；供测试隔离与排障使用。"""
+    with _dns_cache_lock:
+        _dns_cache.clear()
+
+
+def _dns_cache_ttl_seconds() -> float:
+    """读取 DNS 缓存 TTL（秒）；环境变量非法时回退默认值，0 或负数禁用缓存。"""
+    raw = os.environ.get(_AUDIO_URL_DNS_CACHE_TTL_ENV)
+    if raw is None or not raw.strip():
+        return DEFAULT_AUDIO_URL_DNS_CACHE_TTL_SECONDS
     try:
-        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except OSError as error:
-        raise AudioUrlError(f"audio_url 主机解析失败: {host}: {error}") from error
+        ttl = float(raw)
+    except ValueError:
+        return DEFAULT_AUDIO_URL_DNS_CACHE_TTL_SECONDS
+    if not math.isfinite(ttl):
+        return DEFAULT_AUDIO_URL_DNS_CACHE_TTL_SECONDS
+    if ttl <= 0:
+        return 0.0
+    return ttl
+
+
+def _ip_literal_addresses(host: str) -> tuple[str, ...] | None:
+    """主机名本身是 IP 字面量时直接返回，避免无谓的 DNS 查询。"""
+    candidate = host.strip()
+    if candidate.startswith("[") and candidate.endswith("]"):
+        candidate = candidate[1:-1]
+    try:
+        ipaddress.ip_address(candidate.split("%", 1)[0])
+    except ValueError:
+        return None
+    return (candidate,)
+
+
+def _is_transient_dns_error(error: OSError) -> bool:
+    """区分临时解析失败（可短退避重试）与永久失败（不等待）。"""
+    if isinstance(error, socket.gaierror):
+        code = getattr(error, "errno", None)
+        if code is None and error.args:
+            code = error.args[0]
+        if code == socket.EAI_AGAIN:
+            return True
+        return code in _DNS_TRANSIENT_ERRNOS
+    if isinstance(error, TimeoutError):
+        return True
+    return getattr(error, "errno", None) in _DNS_TRANSIENT_ERRNOS
+
+
+def _query_dns_addresses(host: str, port: int) -> tuple[str, ...]:
+    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     addresses: list[str] = []
     for info in infos:
         address = info[4][0]
@@ -213,6 +281,121 @@ def _resolve_allowed_addresses(
             addresses.append(address)
     if not addresses:
         raise AudioUrlError(f"audio_url 主机未解析出地址: {host}")
+    return tuple(addresses)
+
+
+def _resolve_dns_with_retry(
+    host: str,
+    port: int,
+    *,
+    deadline: float | None = None,
+) -> tuple[str, ...]:
+    last_error: OSError | None = None
+    max_attempts = len(_DNS_RETRY_BACKOFF_SECONDS) + 1
+    for attempt in range(max_attempts):
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        try:
+            return _query_dns_addresses(host, port)
+        except OSError as error:
+            last_error = error
+            if attempt >= max_attempts - 1 or not _is_transient_dns_error(error):
+                break
+            delay = _DNS_RETRY_BACKOFF_SECONDS[attempt]
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or delay >= remaining:
+                    break
+            time.sleep(delay)
+    if last_error is None:
+        raise AudioUrlError(f"audio_url 主机解析超时（超过总时长上限）: {host}")
+    raise AudioUrlError(f"audio_url 主机解析失败: {host}: {last_error}") from last_error
+
+
+def _await_dns_flight(
+    host: str,
+    flight: _DnsResolutionFlight,
+    deadline: float | None,
+) -> tuple[str, ...]:
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not flight.event.wait(remaining):
+            raise AudioUrlError(f"audio_url 主机解析超时（超过总时长上限）: {host}")
+    else:
+        flight.event.wait()
+    if flight.error is not None:
+        raise flight.error
+    if flight.addresses is None:
+        raise AudioUrlError(f"audio_url 主机解析失败: {host}: 解析结果为空")
+    return flight.addresses
+
+
+def _resolve_host_addresses(
+    host: str,
+    port: int,
+    *,
+    deadline: float | None = None,
+) -> tuple[str, ...]:
+    """进程内 TTL 缓存 + 同主机并发单飞合并，只返回原始解析 IP 元组。
+
+    失败结果绝不缓存；这里不做私网/公网策略校验，由调用方按
+    `allow_private_ips` 对每次返回重新校验，避免两类策略共用缓存互相污染。
+    """
+    literal = _ip_literal_addresses(host)
+    if literal is not None:
+        return literal
+    key = (host.strip().lower(), port)
+    ttl = _dns_cache_ttl_seconds()
+    now = time.monotonic()
+    with _dns_cache_lock:
+        if ttl > 0:
+            entry = _dns_cache.get(key)
+            if entry is not None:
+                if entry.expires_at > now:
+                    return entry.addresses
+                _dns_cache.pop(key, None)
+        flight = _dns_inflight.get(key)
+        if flight is None:
+            flight = _DnsResolutionFlight(event=threading.Event())
+            _dns_inflight[key] = flight
+            is_leader = True
+        else:
+            is_leader = False
+    if not is_leader:
+        return _await_dns_flight(host, flight, deadline)
+
+    try:
+        addresses = _resolve_dns_with_retry(host, port, deadline=deadline)
+    except BaseException as error:
+        flight.error = error
+        with _dns_cache_lock:
+            if _dns_inflight.get(key) is flight:
+                _dns_inflight.pop(key, None)
+        flight.event.set()
+        raise
+
+    flight.addresses = addresses
+    with _dns_cache_lock:
+        if _dns_inflight.get(key) is flight:
+            _dns_inflight.pop(key, None)
+        current_ttl = _dns_cache_ttl_seconds()
+        if current_ttl > 0:
+            _dns_cache[key] = _DnsCacheEntry(
+                expires_at=time.monotonic() + current_ttl,
+                addresses=addresses,
+            )
+    flight.event.set()
+    return addresses
+
+
+def _resolve_allowed_addresses(
+    host: str,
+    port: int,
+    *,
+    allow_private_ips: bool = False,
+    deadline: float | None = None,
+) -> tuple[str, ...]:
+    addresses = _resolve_host_addresses(host, port, deadline=deadline)
     blocked = [
         address
         for address in addresses
@@ -493,10 +676,13 @@ def fetch_audio_url(url: str, dest_path: str, policy: AudioUrlPolicy) -> int:
     """
     deadline = time.monotonic() + policy.total_timeout_seconds
     target, host, port = validate_target_url(url, policy)
+    # 连接失败不主动失效缓存：缓存只存原始解析 IP，使用前重新校验策略；
+    # 短 TTL 到期后自动重查，避免连接抖动时放大 DNS 查询。
     addresses = _resolve_allowed_addresses(
         host,
         port,
         allow_private_ips=policy.allow_private_ips,
+        deadline=deadline,
     )
     total_timeout_message = (
         f"audio_url 下载总时长超过上限（{policy.total_timeout_seconds}s）"
