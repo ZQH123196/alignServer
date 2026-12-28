@@ -19,10 +19,13 @@ from task_store import TaskRecord, TaskStore
 
 TERMINAL_STATUSES = (task_store.SUCCESS, task_store.FAILED)
 
-TaskRunner = Callable[[str, object], Awaitable[str]]
+TaskRunner = Callable[[str, object], Awaitable[str | None]]
 """任务体：给定任务号与载荷，执行到结束并返回结果。
 
-抛异常即失败，执行器把异常原因写进 error，再交给 `on_failure` 记录日志。
+返回字符串即本轮结果，执行器写入 success 终态；返回 None 表示本次执行体
+未取得任务所有权（例如同一 task_id 已在执行，本次请求体已排队待重跑），
+执行器不写终态，避免覆盖正在运行或排队的任务。抛异常即失败，执行器把
+异常原因写进 error，再交给 `on_failure` 记录日志。
 """
 
 
@@ -77,12 +80,17 @@ class Executor:
             # 同任务号被重复提交时，先到者可能已经取走了载荷。后到者取不到就不再执行，
             # 由持有载荷的那个执行体跑完写终态。
             return
-        self._store.mark_running(task_id)
+        previous = self._store.mark_running(task_id)
         try:
             result = await self._run(task_id, payload)
         except BaseException as error:
             self._store.fail(task_id, failure_message_of(error), failure_code_of(error))
             self._on_failure(task_id, error)
+            return
+        if result is None:
+            # 任务体未取得所有权（如 ALREADY_RUNNING）：不拥有终态，不能写结果。
+            # 撤回自己临时写入的 running，避免覆盖先到者并发写入的终态。
+            self._store.rollback_running(task_id, previous)
             return
         self._store.finish(task_id, result)
 

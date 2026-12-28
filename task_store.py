@@ -75,9 +75,33 @@ class TaskStore:
         with self._lock:
             return self._payloads.pop(task_id, None)
 
-    def mark_running(self, task_id: str) -> None:
-        """进入执行中。任务不存在时什么都不做，不凭空造记录。"""
-        self._update(task_id, status=RUNNING)
+    def mark_running(self, task_id: str) -> TaskRecord | None:
+        """进入执行中，返回进入前的记录供未取得所有权时回退。
+
+        任务不存在或已到终态时不动记录并返回 None：迟到的执行体不能把终态
+        重新拉回执行中，也不凭空造记录。
+        """
+        with self._lock:
+            record = self._records.get(task_id)
+            if record is None or record.status in (SUCCESS, FAILED):
+                return None
+            if record.status == RUNNING:
+                return record
+            previous = record
+            self._records[task_id] = replace(record, status=RUNNING)
+            return previous
+
+    def rollback_running(self, task_id: str, previous: TaskRecord | None) -> None:
+        """撤回 `mark_running` 的临时状态，仅当记录仍是本次写出的 RUNNING。
+
+        并发期间先到者可能已写入真实终态：不匹配就不动，避免覆盖终态。
+        """
+        if previous is None:
+            return
+        expected = replace(previous, status=RUNNING)
+        with self._lock:
+            if self._records.get(task_id) == expected:
+                self._records[task_id] = previous
 
     def finish(self, task_id: str, result: str) -> None:
         """写成功终态。"""
