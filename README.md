@@ -326,26 +326,35 @@ rebuild **不按序号配对**。FA 的输出单位是词，不是字：一串�
 
 ## 错误响应
 
-除 200 的对齐结果外，本服务只用两种失败形态。调用方按 `detail.error.type` 分派，不读消息文本。
+除 200 外，本服务有两种失败形态。调用方按结构化错误字段分派，不读消息文本：
 
-| `type` | HTTP | 含义 | 调用方应有动作 |
+- **提交期裁决拒绝**：HTTP 400（`server_error` 为 500），响应体为 `{"error": {"message": "...", "type": "...", "file": "..."}}`，`type` 是机器可读错误类别。
+- **任务体失败**：提交端点仍返回 200 与任务号；查询端点返回 `status = "failed"`，`error_code` 是机器可读错误类别，`error` 是人读诊断文本（首行固定为 `章节文件：<文件名>`）。
+
+| `type` / `error_code` | 失败形态 | 含义 | 调用方应有动作 |
 |---|---|---|---|
-| `invalid_request_error` | 400 | 请求参数问题（模型名、语言、缺 `prompt`、缺省校验） | 改请求。原样重发必然同样被拒 |
-| `audio_defect` | 400 | 这份音频与参考文本不符（当前为整章有效字缺失段超过单段容差） | 作废本章产物并重生成音频，不要原样重发 |
-| `alignment_threshold_error` | 400 | 首尾块对齐失败（来自对齐模式与云端热词模式；仅对齐是纯透传，不抛此错） | 查音频与参考文本。原样重发无意义 |
-| `fa_timestamp_error` | 400 | FA 时间戳校验未通过 | 同上 |
-| `audio_url_error` | 异步任务 failed | `audio_url` 被安全策略拒绝或下载失败（白名单、IP、重定向、超时、超字节、HTTP 非 2xx） | 查链接与白名单配置；不对同一链接盲目重试 |
-| `server_error` | 500 | 服务自身故障（含 GPU OOM 耗尽） | 可重试 |
+| `invalid_request_error` | 提交期 400 | 请求参数问题（模型名、语言、缺 `prompt`、缺省校验） | 改请求。原样重发必然同样被拒 |
+| `audio_defect` | 任务 `failed`（`error_code`） | 这份音频与参考文本不符（当前为整章有效字缺失段超过单段容差） | 作废本章产物并重生成音频，不要原样重发 |
+| `alignment_threshold_error` | 任务 `failed`（`error_code`） | 首尾块对齐失败（来自对齐模式与云端热词模式；仅对齐是纯透传，不抛此错） | 查音频与参考文本。原样重发无意义 |
+| `fa_timestamp_error` | 任务 `failed`（`error_code`） | FA 时间戳校验未通过 | 同上 |
+| `audio_url_error` | 任务 `failed`（`error_code`） | `audio_url` 被安全策略拒绝或下载失败（白名单、IP、重定向、超时、超字节、HTTP 非 2xx） | 查链接与白名单配置；不对同一链接盲目重试 |
+| `server_error` | 提交期 500 或任务 `failed`（`error_code`） | 服务自身故障（含 GPU OOM 耗尽） | 可重试 |
 
-裁决体形状：
+提交期拒绝体形状：
 
 ```json
-{"detail": {"error": {"message": "…", "type": "audio_defect", "reason": "coverage-gap", "file": "merged_<书名>_<语言>_<序号>_<章标题>.opus"}}}
+{"error": {"message": "…", "type": "invalid_request_error", "file": "merged_<书名>_<语言>_<序号>_<章标题>.opus"}}
 ```
 
-`message` 首行固定是 `章节文件：<文件名>`。本服务只收到音频与参考文本，章节身份的唯一载体是文件名。不带它，调用方看到的就是「某次请求缺了 116 字」，无法定位是哪一章。
+任务失败时查询端点返回的记录形状：
 
-`audio_defect` 与 `invalid_request_error` 共用 400，但处置相反，故必须是两个 type。覆盖率不足发生在切块之前，因此这类响应里没有时间戳。
+```json
+{"task_id": "…", "status": "failed", "result": null, "error": "章节文件：merged_<书名>_<语言>_<序号>_<章标题>.opus\n…", "error_code": "audio_defect"}
+```
+
+`error` 首行固定是 `章节文件：<文件名>`。本服务只收到音频与参考文本，章节身份的唯一载体是文件名。不带它，调用方看到的就是「某次请求缺了 116 字」，无法定位是哪一章。
+
+`audio_defect` 只会在任务体内（覆盖率判定发生在切块之前）抛出，按任务失败落账；它与 `invalid_request_error` 处置相反，故必须是两个错误类别，且这类失败没有时间戳。
 
 ## 目录结构
 

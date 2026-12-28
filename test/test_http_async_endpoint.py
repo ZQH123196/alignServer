@@ -225,6 +225,34 @@ def test_model_failure_is_reported_as_failed_with_a_distinguishable_error_type()
     assert error_code == "fa_timestamp_error"
 
 
+def test_audio_defect_failure_is_recorded_with_chapter_identity_and_error_code():
+    """音频缺陷在异步任务体里抛出：查询返回 failed + error_code=audio_defect。
+
+    error 首行必须带章节身份，诊断文本完整保留，调用方据此作废本章产物并触发重跑。
+    """
+    body = """
+    diagnosis = "━━━ ASR 文本覆盖不足 ━━━\\n中间缺失 116 字，超过单段容差。"
+    install(FakePipeline(error=main.AudioDefectError(diagnosis, reason="coverage-gap")))
+    client = client_with_app()
+
+    client.post(
+        "/v1/audio/async/speech?task_id=t-defect",
+        files={"file": ("merged_某书_zh-Hans_34_第34章.opus", b"OggS-fake", "audio/opus")},
+        data={"model": main.VALID_ALIGNMENT_MODELS[0], "prompt": "你好。",
+              "response_format": "verbose_json"},
+    )
+    record = settle(client, "t-defect")
+    print(json.dumps([record["status"], record["error_code"], record["error"]]))
+    """
+    status, error_code, error = json.loads(_run(body))
+
+    assert status == "failed"
+    assert error_code == "audio_defect"
+    assert error.startswith("章节文件：merged_某书_zh-Hans_34_第34章.opus\n")
+    assert "━━━ ASR 文本覆盖不足 ━━━" in error
+    assert "中间缺失 116 字，超过单段容差。" in error
+
+
 def test_temporary_audio_is_deleted_once_the_task_reaches_a_terminal_state():
     """临时音频跟任务走：任务结束后不留残留。
 

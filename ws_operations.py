@@ -25,6 +25,9 @@ _MULTIPART_MEDIA_TYPE = "multipart/form-data"
 MultipartPayloadBuilder = Callable[[str, bytes], object]
 """multipart 提交体的构造器：`(content_type, body) → 应用层载荷`。"""
 
+TaskIdNormalizer = Callable[[str], str]
+"""任务号归一化回调：`原始任务号 → 规范化后的任务号`。"""
+
 
 def _content_type_of(meta: dict) -> str:
     """帧头 `meta.headers` 里的 Content-Type。头名大小写不敏感，缺省为空串。"""
@@ -61,14 +64,20 @@ async def _submit(
     meta: dict,
     body: bytes | None,
     build_multipart_payload: MultipartPayloadBuilder | None,
+    normalize_task_id: TaskIdNormalizer | None = None,
 ) -> dict:
     """提交：任务号在头上，请求体在二进制体里。
 
     multipart 体交给装配方注入的构造器；其余体原样交给应用层。
+    装配方注入了 `normalize_task_id` 时，非空任务号在进入执行器前先归一化。
     """
     task_id = meta.get("task_id")
     if not task_id:
         raise ValueError("task_id is required and must be non-empty")
+    if normalize_task_id is not None:
+        task_id = normalize_task_id(task_id)
+        if not task_id:
+            raise ValueError("task_id is required and must be non-empty")
     content_type = _content_type_of(meta)
     if _is_multipart(content_type):
         if build_multipart_payload is None:
@@ -84,6 +93,7 @@ def build_operations(
     executor_instance: executor.Executor,
     read_chunks,
     build_multipart_payload: MultipartPayloadBuilder | None = None,
+    normalize_task_id: TaskIdNormalizer | None = None,
 ) -> dict:
     """装出 WS 入口的操作表。业务处理函数全部来自应用层，本文件只做转接。
 
@@ -91,10 +101,21 @@ def build_operations(
 
     `build_multipart_payload` 同样由调用方注入：只有接受 multipart 提交的服务需要给。
     不给时收到 multipart 体即报错，不猜它的含义。
+
+    `normalize_task_id` 可选：注入后在提交进入执行器前统一规范化任务号，
+    保证同一任务号经不同入口落到同一任务键；不给时保持原样。
     """
 
     async def submit(operation_id, meta, body):
-        return {"text": await _submit(executor_instance, meta, body, build_multipart_payload)}
+        return {
+            "text": await _submit(
+                executor_instance,
+                meta,
+                body,
+                build_multipart_payload,
+                normalize_task_id,
+            )
+        }
 
     async def query(operation_id, meta, body):
         return {"text": _query(executor_instance, meta)}

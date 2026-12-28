@@ -73,7 +73,7 @@ from env_config import (
     check_lockfile,
     load_server_env,
 )
-from utils import get_container_available_memory, normalize_multipart_line_endings, with_chapter_identity, audio_defect_error_detail
+from utils import get_container_available_memory, normalize_multipart_line_endings, with_chapter_identity
 import transformers
 transformers.logging.set_verbosity_error()
 # set_verbosity_error() 连带关掉权重加载进度条，静默只能靠阶段日志兜住。
@@ -641,14 +641,20 @@ def oom_retry_backoff_seconds(attempt: int, jitter_ratio: float = 0.25) -> float
     return max(0.0, base + random.uniform(-span, span))
 
 
-def as_task_failure(error: "InvalidRequest") -> Exception:
+def as_task_failure(error: "InvalidRequest", file_name: str | None = None) -> Exception:
     """把请求级失败转成执行器能落进任务表的异常。
 
     执行器读两个属性：`error_code`（可判定的失败类型）与消息（人读原因）。
     这里把 `error.error_type` 挂成 `error_code` 属性 —— 不再按类型名造一个
     同名类去骗 `type(error).__name__`，那条路改个文案就断。
+
+    `audio_defect` 只在异步任务体里抛出，查询端只拿得到 `TaskRecord.error`
+    与 `error_code`。诊断文本在这里补齐章节身份前缀，调用方才能定位到章。
     """
-    failure = ValueError(str(error))
+    message = str(error)
+    if error.error_type == "audio_defect":
+        message = with_chapter_identity(message, file_name)
+    failure = ValueError(message)
     failure.error_code = error.error_type  # type: ignore[attr-defined]
     return failure
 
@@ -717,7 +723,7 @@ async def run_alignment_task(task_id: str, request: AlignmentRequest) -> str:
     except InvalidRequest as error:
         # 直接抛 InvalidRequest，执行器会把首行写成 "InvalidRequest"，
         # 盖掉请求级错误类型。转成类名即错误类型的异常再抛。
-        raise as_task_failure(error) from error
+        raise as_task_failure(error, request.file_name) from error
     finally:
         _log_if_still_waiting(req_id, request.file_name)
         unregister(req_id)
@@ -900,11 +906,6 @@ async def _run_pipeline(request: AlignmentRequest, req_id: str) -> dict:
 
 def _rejection_response(error: InvalidRequest, file_name: str | None):
     """把裁决失败编成响应。错误到响应的映射只在这里出现一次。"""
-    if error.error_type == "audio_defect":
-        return JSONResponse(
-            status_code=error.status_code,
-            content=audio_defect_error_detail(str(error), file_name, error.reason),
-        )
     if error.error_type == "server_error":
         return JSONResponse(
             status_code=error.status_code,

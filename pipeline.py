@@ -948,7 +948,7 @@ class LongAudioAlignPipeline:
             
         return None
 
-    def _macro_route_end_cursor(self, ipa_asr, ipa_ref, current_ipa_cursor, chunk_idx, chunk_info, retry_level=0):
+    def _macro_route_end_cursor(self, ipa_asr, ipa_ref, current_ipa_cursor, chunk_idx, chunk_info, retry_level=0, req_id="Unknown"):
         """
         【IPA + 相对寻址机制】
         """
@@ -994,7 +994,7 @@ class LongAudioAlignPipeline:
                 best_match_start = i
 
         if highest_ratio < MATCH_THRESHOLD:
-            return self._macro_route_end_cursor(ipa_asr, ipa_ref, current_ipa_cursor, chunk_idx, chunk_info, retry_level + 1)
+            return self._macro_route_end_cursor(ipa_asr, ipa_ref, current_ipa_cursor, chunk_idx, chunk_info, retry_level + 1, req_id)
 
         sub_match = search_window[best_match_start : best_match_start + window_size]
         opcodes = Levenshtein.opcodes(ipa_asr, sub_match)
@@ -1215,7 +1215,7 @@ class LongAudioAlignPipeline:
                 req_id=req_id,
             )
 
-    def _fa_search_bounds(self, is_head, chunk_audio, clean_reference_text, run_lang, chunk_dur, req_id="Unknown", diag_out=None, asr_char_count=None):
+    def _fa_search_bounds(self, is_head, chunk_audio, clean_reference_text, run_lang, chunk_dur, req_id="Unknown", diag_out=None, asr_char_count=None, chunk_info=None):
         """
         FA 搜边界纠偏（对称模型）：
           - 首 (is_head=True):  锚点 start=0 固定，扫 end 候选（0 -> text_len 方向）
@@ -1227,6 +1227,7 @@ class LongAudioAlignPipeline:
           - 中文 ~4.5 字/秒（270 字/分钟）
           - 英文 ~2.5 词/秒（150 词/分钟）× 5 字符/词 = 12.5 字符/秒
         diag_out: 可选 list，传入则把每个候选的 FA-health 诊断行 append 进去
+        chunk_info: 当前 chunk 的 `{"start", "end"}`；缺省时按 chunk_dur 的相对窗口校验时间戳
         Returns: (orig_start, orig_end, fa_res, score) | 失败返回 (None, None, None, 0.0)
         """
         text_len = len(clean_reference_text)
@@ -1241,7 +1242,8 @@ class LongAudioAlignPipeline:
             anchor = min(dur_anchor, asr_anchor) if asr_anchor > dur_anchor * 1.5 else dur_anchor
         else:
             anchor = dur_anchor
-        diag_out.append(f"  [FA搜边界锚点] dur_anchor={dur_anchor} asr_anchor={asr_char_count} -> anchor={anchor}")
+        if diag_out is not None:
+            diag_out.append(f"  [FA搜边界锚点] dur_anchor={dur_anchor} asr_anchor={asr_char_count} -> anchor={anchor}")
 
         # 围绕锚点 ± 范围搜长度
         candidate_lengths = sorted(set([
@@ -1252,7 +1254,8 @@ class LongAudioAlignPipeline:
             int(anchor * 1.5),
         ]))
 
-        diag_out.append(f"    [候选边界] 共{len(candidate_lengths)}个候选（锚点={anchor}字）:")
+        if diag_out is not None:
+            diag_out.append(f"    [候选边界] 共{len(candidate_lengths)}个候选（锚点={anchor}字）:")
 
         best = (None, None, None, -1.0)   # 初始 -1，让 score=0 也能被选中
         best_idx = -1
@@ -1271,11 +1274,13 @@ class LongAudioAlignPipeline:
             try:
                 with self.fa_lock:
                     fa_res = self.fa_model.align(audio=[chunk_audio], text=[cand_text], language=run_lang)[0]
+                window_start = chunk_info['start'] if chunk_info is not None else 0.0
+                window_end = chunk_info['end'] if chunk_info is not None else float(chunk_dur)
                 self._assert_fa_timestamps_in_chunk(
-                    fa_res, chunk_info['start'], chunk_info['end'], req_id,
+                    fa_res, window_start, window_end, req_id,
                 )
                 score = self._evaluate_fa_health(fa_res, chunk_dur, diag_out=diag_out, run_lang=run_lang)
-                if diag_out:
+                if diag_out is not None:
                     diag_out[-1] = f"    [候选{ci+1}/{len(candidate_lengths)}] 原文[{c_start}:{c_end}]={c_end-c_start}字 | " + diag_out[-1].lstrip()
                 if score > best[3]:
                     best = (c_start, c_end, fa_res, score)
@@ -1285,7 +1290,7 @@ class LongAudioAlignPipeline:
             except Exception:
                 pass
 
-        if best[3] > 0 and diag_out:
+        if best[3] > 0 and diag_out is not None:
             diag_out.append(f"    [✅ 最优候选{best_idx}] 原文[{best[0]}:{best[1]}]={best[1]-best[0]}字 | score={best[3]:.3f}")
         return best
 
@@ -1333,7 +1338,7 @@ class LongAudioAlignPipeline:
         if is_head:
             diag_lines.append(f"[attempt 1] ASR/IPA 寻路 (正向，扫 end)")
             abs_ipa_end, _, _ = self._macro_route_end_cursor(
-                ipa_asr, ipa_ref, cursor, idx, chunk_info, retry_level=0
+                ipa_asr, ipa_ref, cursor, idx, chunk_info, retry_level=0, req_id=req_id
             )
             asr_orig_start = 0
             asr_orig_end = None
@@ -1392,7 +1397,7 @@ class LongAudioAlignPipeline:
             diag_lines.append(f"[attempt {attempt}] FA 搜边界 (按音频时长估锚)")
             orig_start, orig_end, fa_res, score = self._fa_search_bounds(
                 is_head, chunk_audio, clean_reference_text, run_lang, chunk_dur, req_id,
-                diag_out=diag_lines, asr_char_count=asr_char_count
+                diag_out=diag_lines, asr_char_count=asr_char_count, chunk_info=chunk_info
             )
             if orig_start is None or orig_end is None:
                 diag_lines.append(f"⚠️ attempt {attempt} 无有效候选")
@@ -1755,7 +1760,7 @@ class LongAudioAlignPipeline:
                         ipa_asr = norm_asr
 
                     # 3. 接入基于国际音标与绝对寻址自愈的定位游标计算
-                    abs_ipa_end, ratio, fail_msg = self._macro_route_end_cursor(ipa_asr, ipa_ref, current_ipa_cursor, idx, chunk_info)
+                    abs_ipa_end, ratio, fail_msg = self._macro_route_end_cursor(ipa_asr, ipa_ref, current_ipa_cursor, idx, chunk_info, req_id=req_id)
                     orig_start = prev_orig_end
 
                     if abs_ipa_end is None:

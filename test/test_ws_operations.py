@@ -241,3 +241,68 @@ def test_download_decodes_the_percent_encoded_path():
     _call(operations, "download", {"path": "/download/%E4%B8%AD%E6%96%87.opus"})
 
     assert [str(path) for path in reads] == ["/download/中文.opus"]
+
+
+def test_submit_normalizes_task_id_when_callback_injected():
+    """装配方注入归一化回调后，任务号在进入执行器前先归一化。"""
+    store = task_store.TaskStore()
+    received = []
+
+    async def recording(task_id, payload):
+        received.append(task_id)
+        return "ok"
+
+    async def scenario():
+        executor_instance = executor.Executor(store, recording)
+        operations = ws_operations.build_operations(
+            executor_instance,
+            lambda path: [],
+            normalize_task_id=lambda raw: raw.replace("\\", "/").split("/")[-1].removesuffix(".wav"),
+        )
+        record = await operations["submit"](
+            "req-1",
+            {"task_id": "../x.wav"},
+            b'{"input": "hi"}',
+        )
+        while store.query("x").status != task_store.SUCCESS:
+            await asyncio.sleep(0.005)
+        return record
+
+    record = _run(scenario())
+
+    assert record == {"text": {"task_id": "x", "status": "pending"}}
+    assert received == ["x"]
+
+
+def test_submit_rejects_task_id_that_normalizes_to_empty():
+    """归一化后为空的任务号同样拒绝，不凭空建任务。"""
+    operations = ws_operations.build_operations(
+        _executor(),
+        lambda path: [],
+        normalize_task_id=lambda raw: "",
+    )
+
+    with pytest.raises(ValueError):
+        _run(operations["submit"]("req-1", {"task_id": "../x.wav"}, b"{}"))
+
+
+def test_submit_keeps_raw_task_id_when_no_normalizer_is_injected():
+    """未注入归一化回调时行为不变，任务号原样进入执行器。"""
+    store = task_store.TaskStore()
+    received = []
+
+    async def recording(task_id, payload):
+        received.append(task_id)
+        return "ok"
+
+    async def scenario():
+        executor_instance = executor.Executor(store, recording)
+        operations = ws_operations.build_operations(executor_instance, lambda path: [])
+        record = await operations["submit"]("req-1", {"task_id": "raw-id"}, b"{}")
+        await executor_instance.drain()
+        return record
+
+    record = _run(scenario())
+
+    assert record["text"]["task_id"] == "raw-id"
+    assert received == ["raw-id"]
