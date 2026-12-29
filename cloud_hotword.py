@@ -22,14 +22,14 @@ from occurrence_matching import (
     sample_anchors,
 )
 from term_selection import select_hotword_terms
+from align_errors import AudioDefectError
+from audio_loader import load_mono_16k
+from cloud_language import LANGUAGE_ALIASES, SUPPORTED_LANGUAGES, resolve_language
+from language_maps import is_text_character
+from runtime_observability import log, log_info, log_warn, log_error, log_block
 
 # 繁简转换只在本文件之外的 pipeline 分支使用；本分支的 norm 下标必须与切块同源，
 # 故这里不再做 zhconv 改写（改写会改变文本长度，正是 2026-10-18 第 44 章漂移的成因）。
-
-import sys as _sys
-if 'main' not in _sys.modules and '__main__' in _sys.modules:
-    _sys.modules['main'] = _sys.modules['__main__']
-from main import log, log_info, log_warn, log_error, log_block
 
 # Cloud ASR (qwen-audio-3.1-asr-flash-filetrans 等) 的语言代码契约。
 # 来源：https://platform.qianwenai.com/docs/api-reference/speech-recognition/fun-asr-recording/restful-api
@@ -46,42 +46,6 @@ from main import log, log_info, log_warn, log_error, log_block
 # 本分支当前仅放行 zh / en；未来扩展其他语言时，把目标代码加入
 # SUPPORTED_LANGUAGES 即可（热词提取/归一化目前只对中英做了专门适配，
 # 其余语言需先验证 term_selection / norm_for_match 的行为）。
-SUPPORTED_LANGUAGES = {"zh", "en"}
-
-
-class AudioDefectError(ValueError):
-    """对齐侧判定的「音频缺陷」：音频内容与参考文本不符，不是请求参数问题。
-
-    与普通 `ValueError` 分开，是因为两者的处置相反：
-    - 普通 `ValueError` = 前置条件不满足（参数、语言、模型名），调用方改请求才有意义；
-    - 本类 = 这份音频本身不可用，调用方应作废本章产物并重生成音频。
-
-    `main.py` 据此返回 400 + `type=audio_defect`，调用方（`gen-tts`）读 `type` 决定回退重跑。
-    继承 `ValueError` 是兜底：未升级的调用方仍按普通 400 处理，不会崩在类型上。
-    """
-
-    def __init__(self, message, reason="coverage-gap"):
-        super().__init__(message)
-        self.reason = reason
-
-LANGUAGE_ALIASES = {
-    "chinese": "zh",
-    "english": "en",
-}
-
-
-def resolve_language(language_code):
-    """Resolve language code/alias to zh or en. Raises ValueError for unsupported."""
-    lang = (language_code or "").lower().strip()
-    lang_key = lang.split("-")[0].split("_")[0]
-    lang_key = LANGUAGE_ALIASES.get(lang_key, lang_key)
-    if lang_key not in SUPPORTED_LANGUAGES:
-        raise ValueError(
-            f"Cloud hotword 分支仅支持中文(zh)和英文(en)，"
-            f"当前语言 '{language_code}' 不支持。请使用本地模型分支处理其他语言。"
-        )
-    return lang_key
-
 DASHSCOPE_BASE = "https://dashscope.aliyuncs.com/api/v1"
 CLOUD_ASR_MODEL = "qwen-audio-3.1-asr-flash-filetrans"
 CLOUD_ASR_ENDPOINT = f"{DASHSCOPE_BASE}/services/audio/asr/transcription"
@@ -804,27 +768,17 @@ class CloudHotwordAlignPipeline:
 
         # 音频时长必须在覆盖率校验之前算：它是区分「音频缺料」与「ASR 漏转」的唯一判据，
         # 写在 raise 之后等于失败时永远拿不到。
-        import soundfile as sf
-        import torch
-        try:
-            audio_data, sample_rate = sf.read(audio_path)
-        except Exception as err:
+        def _report_audio_read_error(err: BaseException) -> None:
             log_error(
                 f"阶段: 音频读取失败 | 文件={audio_path} | "
                 f"大小={os.path.getsize(audio_path)}B | 详情: {err}",
                 req_id=req_id,
             )
-            raise
 
-        wav = torch.from_numpy(audio_data).float()
-        if wav.dim() > 1:
-            wav = wav.mean(dim=1)
-        if sample_rate != 16000:
-            import torchaudio.functional as F
-            wav = F.resample(wav, sample_rate, 16000)
-            sample_rate = 16000
-
-        physical_audio_duration = len(wav) / sample_rate
+        decoded = load_mono_16k(audio_path, req_id=req_id, on_read_error=_report_audio_read_error)
+        wav = decoded.wav
+        sample_rate = decoded.sample_rate
+        physical_audio_duration = decoded.duration_sec
         physical_duration_ms = physical_audio_duration * 1000
         asr_duration_sec = asr_end_time_ms / 1000.0
         if abs(asr_duration_sec - physical_audio_duration) > 0.05:
@@ -1343,12 +1297,12 @@ class CloudHotwordAlignPipeline:
             tokens = list(ground_truth)
 
             def is_valid_token(tok):
-                return bool(tok) and (tok.isalnum() or unicodedata.category(tok).startswith("L"))
+                return is_text_character(tok)
         else:
             tokens = re.findall(r'\w+|[^\w]', ground_truth, re.UNICODE)
 
             def is_valid_token(tok):
-                return bool(tok) and (tok[0].isalnum() or unicodedata.category(tok[0]).startswith("L"))
+                return bool(tok) and is_text_character(tok[0])
 
         return tokens, is_valid_token
 
@@ -1690,7 +1644,7 @@ class CloudHotwordAlignPipeline:
         tokens, is_valid_token = self._tokenize_reference(ground_truth, lang)
 
         def is_valid_char(ch):
-            return bool(ch) and (ch.isalnum() or unicodedata.category(ch).startswith("L"))
+            return is_text_character(ch)
 
         # 第一趟：逐词定位，把每个词的时间摊给它覆盖的字符
         char_time = [None] * len(ground_truth)

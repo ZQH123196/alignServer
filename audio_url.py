@@ -79,6 +79,60 @@ class AudioUrlPolicy:
         )
 
 
+@dataclass(frozen=True)
+class UrlSecurityPolicy(AudioUrlPolicy):
+    """策略层对象：origin 白名单、IP 判据与脱敏。
+
+    继承 ``AudioUrlPolicy`` 的字段与默认值，供装配层与下载门面以对象方式调用；
+    模块级同名函数继续保留为薄包装，公开签名不变。
+    """
+
+    def validate_target_url(self, url: str) -> tuple[str, str, int]:
+        return validate_target_url(url, self)
+
+    def is_public_ip(self, address: str) -> bool:
+        return is_public_ip(address)
+
+    def is_allowed_ip(self, address: str) -> bool:
+        return is_allowed_ip(address, allow_private_ips=self.allow_private_ips)
+
+    def resolve_allowed_addresses(
+        self,
+        host: str,
+        port: int,
+        *,
+        allow_private_ips: bool | None = None,
+        deadline: float | None = None,
+        resolver: "SingleFlightDnsResolver | None" = None,
+    ) -> tuple[str, ...]:
+        effective_allow_private = (
+            self.allow_private_ips if allow_private_ips is None else allow_private_ips
+        )
+        addresses = _resolve_host_addresses(host, port, deadline=deadline, resolver=resolver)
+        blocked = [
+            address
+            for address in addresses
+            if not is_allowed_ip(address, allow_private_ips=effective_allow_private)
+        ]
+        if blocked:
+            if effective_allow_private:
+                raise AudioUrlError(
+                    f"拒绝拉取受限地址（仅允许公网或 RFC1918/ULA 私网）: {host} -> {', '.join(blocked)}"
+                )
+            raise AudioUrlError(
+                f"拒绝拉取非公网地址: {host} -> {', '.join(blocked)}"
+            )
+        return tuple(addresses)
+
+    @staticmethod
+    def redact_url_for_log(url: str) -> str:
+        return redact_url_for_log(url)
+
+    @staticmethod
+    def redact_url_queries(text: str) -> str:
+        return redact_url_queries(text)
+
+
 def _format_origin(scheme: str, host: str, port: int) -> str:
     display_host = f"[{host}]" if ":" in host else host
     if port == _DEFAULT_PORTS[scheme]:
@@ -219,15 +273,141 @@ class _DnsResolutionFlight:
     error: BaseException | None = None
 
 
-_dns_cache_lock = threading.Lock()
-_dns_cache: dict[tuple[str, int], _DnsCacheEntry] = {}
-_dns_inflight: dict[tuple[str, int], _DnsResolutionFlight] = {}
+class SingleFlightDnsResolver:
+    """进程内 DNS TTL 缓存 + 同主机并发单飞合并 + 临时错误退避重试。
+
+    通过构造函数注入 ``query_fn``、``clock``、``sleep_fn`` 与 ``ttl_fn``，生产默认使用
+    标准库适配；测试可注入虚拟时钟与假查询，不必 monkeypatch 全局函数。
+    """
+
+    def __init__(
+        self,
+        *,
+        query_fn=None,
+        clock=None,
+        sleep_fn=None,
+        ttl_fn=None,
+    ) -> None:
+        self._query_fn = query_fn or (lambda host, port: _query_dns_addresses(host, port))
+        self._clock = clock or (lambda: time.monotonic())
+        self._sleep_fn = sleep_fn or (lambda delay: time.sleep(delay))
+        self._ttl_fn = ttl_fn or (lambda: _dns_cache_ttl_seconds())
+        self._lock = threading.Lock()
+        self._cache: dict[tuple[str, int], _DnsCacheEntry] = {}
+        self._inflight: dict[tuple[str, int], _DnsResolutionFlight] = {}
+
+    def clear_cache(self) -> None:
+        with self._lock:
+            self._cache.clear()
+
+    def _resolve_with_retry(
+        self,
+        host: str,
+        port: int,
+        *,
+        deadline: float | None = None,
+    ) -> tuple[str, ...]:
+        last_error: OSError | None = None
+        max_attempts = len(_DNS_RETRY_BACKOFF_SECONDS) + 1
+        for attempt in range(max_attempts):
+            if deadline is not None and self._clock() >= deadline:
+                break
+            try:
+                return self._query_fn(host, port)
+            except OSError as error:
+                last_error = error
+                if attempt >= max_attempts - 1 or not _is_transient_dns_error(error):
+                    break
+                delay = _DNS_RETRY_BACKOFF_SECONDS[attempt]
+                if deadline is not None:
+                    remaining = deadline - self._clock()
+                    if remaining <= 0 or delay >= remaining:
+                        break
+                self._sleep_fn(delay)
+        if last_error is None:
+            raise AudioUrlError(f"audio_url 主机解析超时（超过总时长上限）: {host}")
+        raise AudioUrlError(f"audio_url 主机解析失败: {host}: {last_error}") from last_error
+
+    def _await_flight(
+        self,
+        host: str,
+        flight: _DnsResolutionFlight,
+        deadline: float | None,
+    ) -> tuple[str, ...]:
+        if deadline is not None:
+            remaining = deadline - self._clock()
+            if remaining <= 0 or not flight.event.wait(remaining):
+                raise AudioUrlError(f"audio_url 主机解析超时（超过总时长上限）: {host}")
+        else:
+            flight.event.wait()
+        if flight.error is not None:
+            raise flight.error
+        if flight.addresses is None:
+            raise AudioUrlError(f"audio_url 主机解析失败: {host}: 解析结果为空")
+        return flight.addresses
+
+    def resolve(
+        self,
+        host: str,
+        port: int,
+        *,
+        deadline: float | None = None,
+    ) -> tuple[str, ...]:
+        """只返回原始解析 IP 元组；失败不缓存，也不做私网/公网策略校验。"""
+        literal = _ip_literal_addresses(host)
+        if literal is not None:
+            return literal
+        key = (host.strip().lower(), port)
+        ttl = self._ttl_fn()
+        now = self._clock()
+        with self._lock:
+            if ttl > 0:
+                entry = self._cache.get(key)
+                if entry is not None:
+                    if entry.expires_at > now:
+                        return entry.addresses
+                    self._cache.pop(key, None)
+            flight = self._inflight.get(key)
+            if flight is None:
+                flight = _DnsResolutionFlight(event=threading.Event())
+                self._inflight[key] = flight
+                is_leader = True
+            else:
+                is_leader = False
+        if not is_leader:
+            return self._await_flight(host, flight, deadline)
+
+        try:
+            addresses = self._resolve_with_retry(host, port, deadline=deadline)
+        except BaseException as error:
+            flight.error = error
+            with self._lock:
+                if self._inflight.get(key) is flight:
+                    self._inflight.pop(key, None)
+            flight.event.set()
+            raise
+
+        flight.addresses = addresses
+        with self._lock:
+            if self._inflight.get(key) is flight:
+                self._inflight.pop(key, None)
+            current_ttl = self._ttl_fn()
+            if current_ttl > 0:
+                self._cache[key] = _DnsCacheEntry(
+                    expires_at=self._clock() + current_ttl,
+                    addresses=addresses,
+                )
+        flight.event.set()
+        return addresses
+
+
+_DEFAULT_DNS_RESOLVER = SingleFlightDnsResolver()
+"""进程内默认 DNS 解析器；``fetch_audio_url`` 与 ``clear_dns_cache`` 共用。"""
 
 
 def clear_dns_cache() -> None:
     """清空进程内 DNS 缓存；供测试隔离与排障使用。"""
-    with _dns_cache_lock:
-        _dns_cache.clear()
+    _DEFAULT_DNS_RESOLVER.clear_cache()
 
 
 def _dns_cache_ttl_seconds() -> float:
@@ -284,108 +464,15 @@ def _query_dns_addresses(host: str, port: int) -> tuple[str, ...]:
     return tuple(addresses)
 
 
-def _resolve_dns_with_retry(
-    host: str,
-    port: int,
-    *,
-    deadline: float | None = None,
-) -> tuple[str, ...]:
-    last_error: OSError | None = None
-    max_attempts = len(_DNS_RETRY_BACKOFF_SECONDS) + 1
-    for attempt in range(max_attempts):
-        if deadline is not None and time.monotonic() >= deadline:
-            break
-        try:
-            return _query_dns_addresses(host, port)
-        except OSError as error:
-            last_error = error
-            if attempt >= max_attempts - 1 or not _is_transient_dns_error(error):
-                break
-            delay = _DNS_RETRY_BACKOFF_SECONDS[attempt]
-            if deadline is not None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0 or delay >= remaining:
-                    break
-            time.sleep(delay)
-    if last_error is None:
-        raise AudioUrlError(f"audio_url 主机解析超时（超过总时长上限）: {host}")
-    raise AudioUrlError(f"audio_url 主机解析失败: {host}: {last_error}") from last_error
-
-
-def _await_dns_flight(
-    host: str,
-    flight: _DnsResolutionFlight,
-    deadline: float | None,
-) -> tuple[str, ...]:
-    if deadline is not None:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0 or not flight.event.wait(remaining):
-            raise AudioUrlError(f"audio_url 主机解析超时（超过总时长上限）: {host}")
-    else:
-        flight.event.wait()
-    if flight.error is not None:
-        raise flight.error
-    if flight.addresses is None:
-        raise AudioUrlError(f"audio_url 主机解析失败: {host}: 解析结果为空")
-    return flight.addresses
-
-
 def _resolve_host_addresses(
     host: str,
     port: int,
     *,
     deadline: float | None = None,
+    resolver: SingleFlightDnsResolver | None = None,
 ) -> tuple[str, ...]:
-    """进程内 TTL 缓存 + 同主机并发单飞合并，只返回原始解析 IP 元组。
-
-    失败结果绝不缓存；这里不做私网/公网策略校验，由调用方按
-    `allow_private_ips` 对每次返回重新校验，避免两类策略共用缓存互相污染。
-    """
-    literal = _ip_literal_addresses(host)
-    if literal is not None:
-        return literal
-    key = (host.strip().lower(), port)
-    ttl = _dns_cache_ttl_seconds()
-    now = time.monotonic()
-    with _dns_cache_lock:
-        if ttl > 0:
-            entry = _dns_cache.get(key)
-            if entry is not None:
-                if entry.expires_at > now:
-                    return entry.addresses
-                _dns_cache.pop(key, None)
-        flight = _dns_inflight.get(key)
-        if flight is None:
-            flight = _DnsResolutionFlight(event=threading.Event())
-            _dns_inflight[key] = flight
-            is_leader = True
-        else:
-            is_leader = False
-    if not is_leader:
-        return _await_dns_flight(host, flight, deadline)
-
-    try:
-        addresses = _resolve_dns_with_retry(host, port, deadline=deadline)
-    except BaseException as error:
-        flight.error = error
-        with _dns_cache_lock:
-            if _dns_inflight.get(key) is flight:
-                _dns_inflight.pop(key, None)
-        flight.event.set()
-        raise
-
-    flight.addresses = addresses
-    with _dns_cache_lock:
-        if _dns_inflight.get(key) is flight:
-            _dns_inflight.pop(key, None)
-        current_ttl = _dns_cache_ttl_seconds()
-        if current_ttl > 0:
-            _dns_cache[key] = _DnsCacheEntry(
-                expires_at=time.monotonic() + current_ttl,
-                addresses=addresses,
-            )
-    flight.event.set()
-    return addresses
+    """兼容入口：默认使用进程内单飞解析器。"""
+    return (resolver or _DEFAULT_DNS_RESOLVER).resolve(host, port, deadline=deadline)
 
 
 def _resolve_allowed_addresses(
@@ -394,8 +481,9 @@ def _resolve_allowed_addresses(
     *,
     allow_private_ips: bool = False,
     deadline: float | None = None,
+    resolver: SingleFlightDnsResolver | None = None,
 ) -> tuple[str, ...]:
-    addresses = _resolve_host_addresses(host, port, deadline=deadline)
+    addresses = _resolve_host_addresses(host, port, deadline=deadline, resolver=resolver)
     blocked = [
         address
         for address in addresses
@@ -410,7 +498,6 @@ def _resolve_allowed_addresses(
             f"拒绝拉取非公网地址: {host} -> {', '.join(blocked)}"
         )
     return tuple(addresses)
-
 
 def redact_url_for_log(url: str) -> str:
     """日志用的 URL：把查询串整体替换为 `***`，避免泄露签名或令牌。"""
@@ -467,8 +554,9 @@ class _DownloadDeadlineGuard:
     shutdown dup 即可打断 TLS 握手、响应头与 chunk 读取内部的阻塞。
     """
 
-    def __init__(self, deadline: float):
+    def __init__(self, deadline: float, *, clock=None):
         self._deadline = deadline
+        self._clock = clock or (lambda: time.monotonic())
         self._lock = threading.Lock()
         self._sockets: set[socket.socket] = set()
         self._stopped = False
@@ -487,7 +575,7 @@ class _DownloadDeadlineGuard:
             return self._expired
 
     def remaining(self) -> float:
-        return max(0.0, self._deadline - time.monotonic())
+        return max(0.0, self._deadline - self._clock())
 
     def register(self, sock: socket.socket) -> None:
         try:
@@ -520,7 +608,7 @@ class _DownloadDeadlineGuard:
 
     def _run(self) -> None:
         while True:
-            remaining = self._deadline - time.monotonic()
+            remaining = self._deadline - self._clock()
             if remaining <= 0:
                 break
             if self._stop_event.wait(remaining):
@@ -668,6 +756,112 @@ def _remove_if_exists(path: str) -> None:
         pass
 
 
+class PinnedHttpDownloader:
+    """固定 IP 下载器：封装连接池适配、看门狗、流式落盘、大小上限与失败清理。"""
+
+    def __init__(
+        self,
+        policy: AudioUrlPolicy,
+        *,
+        session_factory=None,
+        deadline_guard_factory=None,
+        clock=None,
+        remove_file_fn=None,
+    ) -> None:
+        self.policy = policy
+        self._session_factory = session_factory or _build_pinned_session
+        self._clock = clock or (lambda: time.monotonic())
+        self._deadline_guard_factory = deadline_guard_factory or (
+            lambda deadline: _DownloadDeadlineGuard(deadline, clock=self._clock)
+        )
+        self._remove_file = remove_file_fn or _remove_if_exists
+        self._total_timeout_message = (
+            f"audio_url 下载总时长超过上限（{policy.total_timeout_seconds}s）"
+        )
+
+    def download(
+        self,
+        target: str,
+        addresses: tuple[str, ...],
+        dest_path: str,
+        deadline: float,
+    ) -> int:
+        """把 ``target`` 下载到 ``dest_path``，返回写入字节数；失败清理半截文件。"""
+        policy = self.policy
+        total_timeout_message = self._total_timeout_message
+        deadline_guard = self._deadline_guard_factory(deadline)
+        session: requests.Session | None = None
+        written = 0
+        try:
+            session = self._session_factory(addresses, deadline_guard)
+            if self._clock() >= deadline:
+                raise AudioUrlError(total_timeout_message)
+            with session.get(
+                target,
+                stream=True,
+                timeout=(policy.timeout_seconds, policy.timeout_seconds),
+                allow_redirects=False,
+            ) as response:
+                if response.is_redirect or 300 <= response.status_code < 400:
+                    raise AudioUrlError(f"禁止 audio_url 重定向（HTTP {response.status_code}）")
+                if not 200 <= response.status_code < 300:
+                    raise AudioUrlError(f"audio_url 拉取失败（HTTP {response.status_code}）")
+                content_length = response.headers.get("Content-Length")
+                if content_length is not None:
+                    try:
+                        declared_bytes = int(content_length)
+                    except (TypeError, ValueError):
+                        declared_bytes = None
+                    if declared_bytes is not None and declared_bytes > policy.max_bytes:
+                        raise AudioUrlError(
+                            f"audio_url 内容超过最大字节限制 {policy.max_bytes}"
+                        )
+                with open(dest_path, "wb") as output:
+                    for chunk in response.iter_content(chunk_size=_CHUNK_SIZE):
+                        if self._clock() >= deadline or deadline_guard.expired:
+                            raise AudioUrlError(total_timeout_message)
+                        if not chunk:
+                            continue
+                        written += len(chunk)
+                        if written > policy.max_bytes:
+                            raise AudioUrlError(
+                                f"audio_url 内容超过最大字节限制 {policy.max_bytes}"
+                            )
+                        output.write(chunk)
+        except AudioUrlError:
+            self._remove_file(dest_path)
+            raise
+        except requests.Timeout as error:
+            self._remove_file(dest_path)
+            if deadline_guard.expired or self._clock() >= deadline:
+                raise AudioUrlError(total_timeout_message) from error
+            raise AudioUrlError(f"audio_url 拉取超时（{policy.timeout_seconds}s）") from error
+        except requests.RequestException as error:
+            self._remove_file(dest_path)
+            if deadline_guard.expired or self._clock() >= deadline:
+                raise AudioUrlError(total_timeout_message) from error
+            raise AudioUrlError(
+                f"audio_url 拉取失败: {_redact_error_text(error, target)}"
+            ) from error
+        except OSError as error:
+            self._remove_file(dest_path)
+            if deadline_guard.expired or self._clock() >= deadline:
+                raise AudioUrlError(total_timeout_message) from error
+            raise AudioUrlError(f"audio_url 落盘失败: {error}") from error
+        finally:
+            deadline_guard.stop()
+            if session is not None:
+                session.close()
+
+        if deadline_guard.expired or self._clock() >= deadline:
+            self._remove_file(dest_path)
+            raise AudioUrlError(total_timeout_message)
+        if written == 0:
+            self._remove_file(dest_path)
+            raise AudioUrlError("audio_url 返回空内容")
+        return written
+
+
 def fetch_audio_url(url: str, dest_path: str, policy: AudioUrlPolicy) -> int:
     """把 `url` 下载到 `dest_path`，返回写入字节数。
 
@@ -684,78 +878,5 @@ def fetch_audio_url(url: str, dest_path: str, policy: AudioUrlPolicy) -> int:
         allow_private_ips=policy.allow_private_ips,
         deadline=deadline,
     )
-    total_timeout_message = (
-        f"audio_url 下载总时长超过上限（{policy.total_timeout_seconds}s）"
-    )
-
-    deadline_guard = _DownloadDeadlineGuard(deadline)
-    session: requests.Session | None = None
-    written = 0
-    try:
-        session = _build_pinned_session(addresses, deadline_guard)
-        if time.monotonic() >= deadline:
-            raise AudioUrlError(total_timeout_message)
-        with session.get(
-            target,
-            stream=True,
-            timeout=(policy.timeout_seconds, policy.timeout_seconds),
-            allow_redirects=False,
-        ) as response:
-            if response.is_redirect or 300 <= response.status_code < 400:
-                raise AudioUrlError(f"禁止 audio_url 重定向（HTTP {response.status_code}）")
-            if not 200 <= response.status_code < 300:
-                raise AudioUrlError(f"audio_url 拉取失败（HTTP {response.status_code}）")
-            content_length = response.headers.get("Content-Length")
-            if content_length is not None:
-                try:
-                    declared_bytes = int(content_length)
-                except (TypeError, ValueError):
-                    declared_bytes = None
-                if declared_bytes is not None and declared_bytes > policy.max_bytes:
-                    raise AudioUrlError(
-                        f"audio_url 内容超过最大字节限制 {policy.max_bytes}"
-                    )
-            with open(dest_path, "wb") as output:
-                for chunk in response.iter_content(chunk_size=_CHUNK_SIZE):
-                    if time.monotonic() >= deadline or deadline_guard.expired:
-                        raise AudioUrlError(total_timeout_message)
-                    if not chunk:
-                        continue
-                    written += len(chunk)
-                    if written > policy.max_bytes:
-                        raise AudioUrlError(
-                            f"audio_url 内容超过最大字节限制 {policy.max_bytes}"
-                        )
-                    output.write(chunk)
-    except AudioUrlError:
-        _remove_if_exists(dest_path)
-        raise
-    except requests.Timeout as error:
-        _remove_if_exists(dest_path)
-        if deadline_guard.expired or time.monotonic() >= deadline:
-            raise AudioUrlError(total_timeout_message) from error
-        raise AudioUrlError(f"audio_url 拉取超时（{policy.timeout_seconds}s）") from error
-    except requests.RequestException as error:
-        _remove_if_exists(dest_path)
-        if deadline_guard.expired or time.monotonic() >= deadline:
-            raise AudioUrlError(total_timeout_message) from error
-        raise AudioUrlError(
-            f"audio_url 拉取失败: {_redact_error_text(error, target)}"
-        ) from error
-    except OSError as error:
-        _remove_if_exists(dest_path)
-        if deadline_guard.expired or time.monotonic() >= deadline:
-            raise AudioUrlError(total_timeout_message) from error
-        raise AudioUrlError(f"audio_url 落盘失败: {error}") from error
-    finally:
-        deadline_guard.stop()
-        if session is not None:
-            session.close()
-
-    if deadline_guard.expired or time.monotonic() >= deadline:
-        _remove_if_exists(dest_path)
-        raise AudioUrlError(total_timeout_message)
-    if written == 0:
-        _remove_if_exists(dest_path)
-        raise AudioUrlError("audio_url 返回空内容")
-    return written
+    downloader = PinnedHttpDownloader(policy)
+    return downloader.download(target, addresses, dest_path, deadline)

@@ -4,19 +4,6 @@
 1. 缺失位置决定判断分支。中间缺段不能拿「尾部未转写时长」推断成因。
 2. 不出现 refLen / matched / refNorm / 流尾 等内部指标名。
 """
-
-import sys
-import types
-
-# cloud_hotword 顶层 `from main import log...`；pytest 下 `__main__` 是 pytest 本身，
-# 其兼容分支会把 pytest 塞成 `main` 导致 ImportError。这里先注入只含日志函数的桩。
-if "main" not in sys.modules:
-    _main_stub = types.ModuleType("main")
-    for _name in ("log", "log_info", "log_warn", "log_error", "log_block"):
-        setattr(_main_stub, _name, lambda *args, **kwargs: None)
-    _main_stub.get_task_info = lambda: {}
-    sys.modules["main"] = _main_stub
-
 from cloud_hotword import (  # noqa: E402
     coverage_gap_verdict,
     format_coverage_diagnosis,

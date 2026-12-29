@@ -14,17 +14,8 @@
 `_decide_chunk_repairs` 的返回值就是判定结果，日志只是它的副产物。
 """
 
-import sys
-import types
 import unittest
 from types import SimpleNamespace
-
-if "main" not in sys.modules:
-    _main_stub = types.ModuleType("main")
-    for _name in ("log", "log_info", "log_warn", "log_error", "log_block"):
-        setattr(_main_stub, _name, lambda *args, **kwargs: None)
-    _main_stub.get_task_info = lambda: {}
-    sys.modules["main"] = _main_stub
 
 from cloud_hotword import (  # noqa: E402
     CHUNK_RATE_BAND_HIGH,

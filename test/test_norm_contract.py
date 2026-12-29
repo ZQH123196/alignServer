@@ -8,19 +8,6 @@
 2. 全角字母数字按 1:1 折成半角再匹配，使参考文本与 ASR 转写同形可比；
 3. 标点仍然全部删除，且不做任何读音替换（替换会让 ASR 多出参考文本没有的字）。
 """
-
-import sys
-import types
-
-# cloud_hotword 顶层 `from main import log...`；pytest 下 `__main__` 是 pytest 本身，
-# 其兼容分支会把 pytest 塞成 `main` 导致 ImportError。这里先注入只含日志函数的桩。
-if "main" not in sys.modules:
-    _main_stub = types.ModuleType("main")
-    for _name in ("log", "log_info", "log_warn", "log_error", "log_block"):
-        setattr(_main_stub, _name, lambda *args, **kwargs: None)
-    _main_stub.get_task_info = lambda: {}
-    sys.modules["main"] = _main_stub
-
 from cloud_hotword import (  # noqa: E402
     _halfwidth_alnum,
     _is_match_char,

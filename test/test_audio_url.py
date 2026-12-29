@@ -1133,3 +1133,127 @@ class FetchAudioUrlTests(_DnsCacheIsolatedTestCase):
         self.assertNotIn("super-secret", str(ctx.exception))
         self.assertIn("?***", str(ctx.exception))
         self.assertFalse(os.path.exists(self.dest))
+
+
+class DependencyInjectionBoundaryTests(unittest.TestCase):
+    """重构后的三层内聚对象：可注入时钟、查询函数与下载会话。"""
+
+    def test_url_security_policy_object_matches_module_functions(self):
+        policy = audio_url.UrlSecurityPolicy(
+            allowed_origins=("http://audio.example:18080",),
+            timeout_seconds=5,
+            max_bytes=100,
+        )
+        self.assertEqual(
+            policy.validate_target_url("http://audio.example:18080/a.opus"),
+            validate_target_url("http://audio.example:18080/a.opus", policy),
+        )
+        self.assertTrue(policy.is_public_ip("93.184.216.34"))
+        self.assertFalse(policy.is_allowed_ip("10.0.0.1"))
+        self.assertEqual(policy.redact_url_for_log("http://x/a?token=1"), "http://x/a?***")
+
+    def test_single_flight_resolver_injected_clock_serves_cache_and_refreshes(self):
+        tick = {"now": 100.0}
+        calls = []
+
+        def query(host, port):
+            calls.append((host, port))
+            return ("93.184.216.34",)
+
+        resolver = audio_url.SingleFlightDnsResolver(
+            query_fn=query,
+            clock=lambda: tick["now"],
+            sleep_fn=lambda _delay: None,
+            ttl_fn=lambda: 60.0,
+        )
+        self.assertEqual(resolver.resolve("audio.example", 18080), ("93.184.216.34",))
+        tick["now"] = 159.9
+        resolver.resolve("audio.example", 18080)
+        self.assertEqual(len(calls), 1)
+        tick["now"] = 160.1
+        resolver.resolve("audio.example", 18080)
+        self.assertEqual(len(calls), 2)
+        resolver.clear_cache()
+        resolver.resolve("audio.example", 18080)
+        self.assertEqual(len(calls), 3)
+
+    def test_single_flight_resolver_injected_sleep_backoff_sequence(self):
+        sleeps = []
+        clock = {"now": 200.0}
+
+        def query(host, port):
+            raise socket.gaierror(socket.EAI_AGAIN, "temporary")
+
+        def fake_sleep(delay):
+            sleeps.append(delay)
+            clock["now"] += delay
+
+        resolver = audio_url.SingleFlightDnsResolver(
+            query_fn=query,
+            clock=lambda: clock["now"],
+            sleep_fn=fake_sleep,
+            ttl_fn=lambda: 0.0,
+        )
+        with self.assertRaises(AudioUrlError):
+            resolver.resolve("audio.example", 18080)
+        self.assertEqual(sleeps, [0.15, 0.35])
+
+        sleeps.clear()
+        clock["now"] = 200.0
+        with self.assertRaises(AudioUrlError):
+            resolver.resolve("audio.example", 18080, deadline=200.2)
+        self.assertEqual(sleeps, [0.15])
+        self.assertLessEqual(clock["now"], 200.2)
+
+    def test_pinned_http_downloader_accepts_injected_session_factory(self):
+        dest = os.path.join(tempfile.gettempdir(), "alignserver-downloader-test.opus")
+        if os.path.exists(dest):
+            os.remove(dest)
+        self.addCleanup(lambda: os.path.exists(dest) and os.remove(dest))
+
+        class Response:
+            status_code = 200
+            headers = {}
+            is_redirect = False
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def iter_content(self, chunk_size=64 * 1024):
+                yield b"OggS"
+
+        class Session:
+            def get(self, target, **kwargs):
+                self.kwargs = kwargs
+                return Response()
+
+            def close(self):
+                self.closed = True
+
+        session = Session()
+        guards = []
+
+        def session_factory(addresses, guard):
+            guards.append(guard)
+            return session
+
+        downloader = audio_url.PinnedHttpDownloader(
+            _policy(),
+            session_factory=session_factory,
+            clock=lambda: 100.0,
+        )
+        written = downloader.download(
+            "http://audio.example:18080/a.opus",
+            ("93.184.216.34",),
+            dest,
+            10_000.0,
+        )
+        self.assertEqual(written, 4)
+        self.assertFalse(session.kwargs["allow_redirects"])
+        self.assertTrue(session.closed)
+        self.assertEqual(len(guards), 1)
+        self.assertFalse(guards[0].expired)
+        self.assertAlmostEqual(guards[0].remaining(), 9_900.0)

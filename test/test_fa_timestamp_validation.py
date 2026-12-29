@@ -469,7 +469,7 @@ class NormalizeCallSiteTests(unittest.TestCase):
 
     SITES = (
         ("pipeline.py", "def _emit_fa(", "_rebuild_words_from_ground_truth(ground_truth, disjoint_fa_res, run_lang)"),
-        ("pipeline.py", "def process_audio_fa_only(", "rebuilt_words = self._rebuild_words_from_ground_truth("),
+        ("fa_only_runner.py", "def process_audio_fa_only(", "rebuild_words_from_ground_truth("),
         ("cloud_hotword.py", "self._assert_fa_timestamps(", "self._rebuild_words("),
     )
 

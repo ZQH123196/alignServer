@@ -1,13 +1,4 @@
-import sys
-import types
 import unittest
-
-if "main" not in sys.modules:
-    _main_stub = types.ModuleType("main")
-    for _name in ("log", "log_info", "log_warn", "log_error", "log_block"):
-        setattr(_main_stub, _name, lambda *args, **kwargs: None)
-    _main_stub.get_task_info = lambda: {}
-    sys.modules["main"] = _main_stub
 
 from cloud_hotword import norm_for_match, norm_for_match_with_map  # noqa: E402
 from term_selection import select_hotword_terms  # noqa: E402

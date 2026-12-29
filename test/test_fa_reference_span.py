@@ -4,19 +4,6 @@
 `_cn_number_to_digits` 会把「十」改写成「10」等，每个改写点都让后续位置右移。
 第 44 章累计漂移 12 字，FA 参考文本越过 chunk 音频窗口 3.1s，被判成伪对齐。
 """
-
-import sys
-import types
-
-# cloud_hotword 顶层 `from main import log...`；pytest 下 `__main__` 是 pytest 本身，
-# 其兼容分支会把 pytest 塞成 `main` 导致 ImportError。这里先注入只含日志函数的桩。
-if "main" not in sys.modules:
-    _main_stub = types.ModuleType("main")
-    for _name in ("log", "log_info", "log_warn", "log_error", "log_block"):
-        setattr(_main_stub, _name, lambda *args, **kwargs: None)
-    _main_stub.get_task_info = lambda: {}
-    sys.modules["main"] = _main_stub
-
 from cloud_hotword import (  # noqa: E402
     norm_for_match,
     norm_for_match_with_map,

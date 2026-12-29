@@ -13,6 +13,8 @@
 `Unsupported language`，对齐直接失败。
 """
 
+import unicodedata
+
 # 1. 常用自然语言 / 别名 → 标准代码。
 LANGUAGE_ALIAS_MAP = {
     "chinese": "zh",
@@ -128,3 +130,12 @@ def is_syllabic_language(lang):
 def is_chinese_language(lang):
     """是否汉字语言：相似度比较前需归一为简体字形。"""
     return _starts_with_any(lang, CHINESE_LANGUAGE_PREFIXES)
+
+
+def is_text_character(ch: str) -> bool:
+    """可发音文本字符单一谓词：保留 Unicode 字母/数字，剔除标点、符号与空白。
+
+    全仓 pipeline / cloud_hotword / fa_word_rebuild 共用这一份实现，
+    避免四处复制同一判定式后各自漂移。
+    """
+    return bool(ch) and (ch.isalnum() or unicodedata.category(ch).startswith("L"))

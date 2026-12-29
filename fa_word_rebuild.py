@@ -27,12 +27,7 @@ clean_token 剔除的符号都按原样输出），使输出 token 拼接严格�
 
 import unicodedata
 
-from language_maps import is_chinese_language, uses_character_tokens
-
-
-def _is_text_character(ch: str) -> bool:
-    """与 pipeline `_is_text_character` / cloud `is_valid_char` 同口径。"""
-    return bool(ch) and (ch.isalnum() or unicodedata.category(ch).startswith("L"))
+from language_maps import is_chinese_language, is_text_character as _is_text_character, uses_character_tokens
 
 
 def _is_kept_char(ch: str) -> bool:
