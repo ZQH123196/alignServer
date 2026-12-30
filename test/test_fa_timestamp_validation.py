@@ -459,7 +459,7 @@ class ClampSeamIntervalTests(unittest.TestCase):
 class NormalizeCallSiteTests(unittest.TestCase):
     """结构守卫：每个 FA→rebuild 接入点都必须先压平再 rebuild。
 
-    pipeline / cloud_hotword 依赖 torch、qwen_asr 与 main 的启动检查，
+    cloud_hotword 依赖 torch、qwen_asr 与 main 的启动检查，
     单测里无法 import，故只能对源码做结构检查。它挡不住逻辑写错，
     挡得住「有人删掉某一处接入」——那正是本次事故的失效类别。
 
@@ -468,7 +468,6 @@ class NormalizeCallSiteTests(unittest.TestCase):
     """
 
     SITES = (
-        ("pipeline.py", "def _emit_fa(", "_rebuild_words_from_ground_truth(ground_truth, disjoint_fa_res, run_lang)"),
         ("fa_only_runner.py", "def process_audio_fa_only(", "rebuild_words_from_ground_truth("),
         ("cloud_hotword.py", "self._assert_fa_timestamps(", "self._rebuild_words("),
     )

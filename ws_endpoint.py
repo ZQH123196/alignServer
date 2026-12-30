@@ -35,6 +35,9 @@ CHUNK_SIZE = 1 << 20
 MAX_ERROR_REASON_CHARS = 200
 """错误帧里原因文本的字符上限。帧头给人看，完整堆栈只进服务端日志。"""
 
+MAX_HEADER_BYTES = 64 * 1024
+"""JSON 帧头的硬上限：64 KiB。超过即按坏帧拒收，防止畸形头耗尽内存。"""
+
 Handler = Callable[[str, dict, bytes | None], Awaitable[dict]]
 """处理函数：`(id, meta, body)` → `{"text": {...}, "body": bytes | None}`。"""
 
@@ -225,11 +228,14 @@ def _header_end(frame: bytes) -> int | None:
 
     只有头会被解码成文本，体是任意字节。故不能按字节扫描 `}`：
     体里的 `}` 一旦被当成头尾，截断就变成静默错误。
+    头长度超过 `MAX_HEADER_BYTES` 直接判坏帧，不再继续扫描。
     """
     depth = 0
     inside_string = False
     escaped = False
     for index, byte in enumerate(frame):
+        if index >= MAX_HEADER_BYTES:
+            return None
         if escaped:
             # 上一个字节是反斜杠：本字节无条件属于字符串内容，不再按引号或括号解释。
             escaped = False

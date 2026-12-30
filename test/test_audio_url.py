@@ -703,7 +703,7 @@ class DnsCacheAndRetryTests(_DnsCacheIsolatedTestCase):
         self.assertEqual(getaddrinfo.call_count, 1)
         sleep.assert_not_called()
 
-    def test_retry_respects_resolution_deadline(self):
+    def test_retry_uses_resolution_budget_not_caller_deadline(self):
         clock = {"now": 200.0}
         sleep_calls = []
 
@@ -714,18 +714,21 @@ class DnsCacheAndRetryTests(_DnsCacheIsolatedTestCase):
         failure = socket.gaierror(
             socket.EAI_AGAIN, "Temporary failure in name resolution"
         )
-        with (
-            patch("audio_url.time.monotonic", side_effect=lambda: clock["now"]),
-            patch("audio_url.time.sleep", side_effect=fake_sleep),
-            patch(
-                "audio_url.socket.getaddrinfo", side_effect=failure
-            ) as getaddrinfo,
-        ):
-            with self.assertRaises(AudioUrlError):
-                audio_url._resolve_allowed_addresses(
-                    "audio.example", 18080, deadline=200.2
-                )
-        self.assertEqual(getaddrinfo.call_count, 2)
+
+        def query(host, port):
+            raise failure
+
+        resolver = audio_url.SingleFlightDnsResolver(
+            query_fn=query,
+            clock=lambda: clock["now"],
+            sleep_fn=fake_sleep,
+            ttl_fn=lambda: 0.0,
+            resolution_timeout_seconds=0.2,
+        )
+        # 调用者 deadline 只有 50ms，但共享解析预算 0.2s 决定重试节奏：
+        # 第一次退避 0.15s 仍会执行，证明 deadline 未截断单飞解析。
+        with self.assertRaises(AudioUrlError):
+            resolver.resolve("audio.example", 18080, deadline=200.05)
         self.assertEqual(sleep_calls, [0.15])
         self.assertLessEqual(clock["now"], 200.2)
 
@@ -1200,10 +1203,11 @@ class DependencyInjectionBoundaryTests(unittest.TestCase):
 
         sleeps.clear()
         clock["now"] = 200.0
+        # 新语义：leader/waiter 的 deadline 只约束等待，不截断共享解析预算。
         with self.assertRaises(AudioUrlError):
             resolver.resolve("audio.example", 18080, deadline=200.2)
-        self.assertEqual(sleeps, [0.15])
-        self.assertLessEqual(clock["now"], 200.2)
+        self.assertEqual(sleeps, [0.15, 0.35])
+        self.assertGreater(clock["now"], 200.2)
 
     def test_pinned_http_downloader_accepts_injected_session_factory(self):
         dest = os.path.join(tempfile.gettempdir(), "alignserver-downloader-test.opus")

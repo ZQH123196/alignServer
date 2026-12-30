@@ -95,7 +95,7 @@ def test_alignment_mode_requires_a_prompt():
             b"RIFF0000WAVEfmt ",
             "chapter.wav",
             request_codec.TranscriptionForm(
-                model=request_codec.VALID_ALIGNMENT_MODELS[0],
+                model=request_codec.VALID_FA_ONLY_MODELS[0],
                 response_format="verbose_json",
             ),
         )

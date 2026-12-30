@@ -9,7 +9,7 @@
 判据只比相对比值（token/秒 的 r/R），故同一组断言对中文（逐字）与英文（按词）都成立 ——
 这也是「多语言只写一套阈值」的守门：若有人把判据改成绝对 token/秒，英文用例会先炸。
 
-为什么直接测私有方法：`process_audio` 需要 GPU、云端 ASR 与音频文件，单测无法驱动。
+为什么直接测私有方法：`process_audio`（云端热词链路）需要 GPU、云端 ASR 与音频文件，单测无法驱动。
 被直接测的 `_repair_chunk_words` / `_diagnose_chunk` 无 I/O、无状态，等价于纯函数；
 `_decide_chunk_repairs` 的返回值就是判定结果，日志只是它的副产物。
 """
@@ -201,9 +201,8 @@ class DiagnoseChunkTests(unittest.TestCase):
         self.assertEqual(valid, 3)
 
     def test_number_span_is_anchored_not_index_paired(self):
-        # 2026-10-27 回归守门：`1500` 在 FA 词表里是**一个**词，参考文本按字切成四份。
-        # 旧实现按序号硬贴：数字之后的字全部错位，块尾落成零时长（实测三章 54 块里
-        # 15 块因此被判 fa-short，进而整章作废、回退重跑 tts）。
+        # `1500` 在 FA 词表里是**一个**词；新切分与 FA 词法对齐后也是一个显示 token，
+        # 时间覆盖整个数字串，数字前后不再逐字错位。
         ground_truth = "价1500元"
         fa_words = [fa_word(0.0, 0.3, "价"), fa_word(0.3, 1.5, "1500"), fa_word(1.5, 2.0, "元")]
 
@@ -214,8 +213,9 @@ class DiagnoseChunkTests(unittest.TestCase):
 
         self.assertIsNone(verdict)
         self.assertEqual(stats["uncovered"], 0)
-        self.assertEqual([round(w["start"], 3) for w in rebuilt], [0.0, 0.3, 0.6, 0.9, 1.2, 1.5])
-        self.assertEqual([round(w["end"], 3) for w in rebuilt], [0.3, 0.6, 0.9, 1.2, 1.5, 2.0])
+        self.assertEqual([w["text"] for w in rebuilt], ["价", "1500", "元"])
+        self.assertEqual([round(w["start"], 3) for w in rebuilt], [0.0, 0.3, 1.5])
+        self.assertEqual([round(w["end"], 3) for w in rebuilt], [0.3, 1.5, 2.0])
 
     def test_many_uncovered_chars_is_a_defect(self):
         # FA 真丢字：剩余的字由缺口夹摊开，但数量达到阈值说明块内时间轴不可信。

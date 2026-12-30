@@ -204,7 +204,7 @@ def test_submit_of_a_multipart_body_builds_the_same_request_as_http():
     audio = b"RIFF0000WAVEfmt "
     multipart_body = (
         part("file", audio, "chapter.wav", "audio/wav")
-        + part("model", request_codec.VALID_ALIGNMENT_MODELS[0].encode())
+        + part("model", request_codec.VALID_FA_ONLY_MODELS[0].encode())
         + part("prompt", "第4章 家族".encode())
         + part("response_format", b"verbose_json")
         + f"--{boundary}--\r\n".encode()
@@ -230,7 +230,7 @@ def test_submit_of_a_multipart_body_builds_the_same_request_as_http():
     assert queried["status"] == "success"
     assert json.loads(queried["result"]) == {
         "task_id": "t-multipart",
-        "mode": "ASR+ForcedAligner",
+        "mode": "ForcedAligner",
         "file_name": "chapter.wav",
         "prompt": "第4章 家族",
         "language": None,

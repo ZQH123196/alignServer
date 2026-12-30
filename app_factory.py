@@ -17,7 +17,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import jieba
-from fastapi import FastAPI, File, Form, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 
@@ -30,11 +30,10 @@ import ws_endpoint
 import ws_operations
 from align_errors import AlignmentThresholdError, AudioDefectError
 from fa_timestamp_validation import FaTimestampError
-from gpu_scheduler import GpuExecutionGuard
+from gpu_scheduler import GpuExecutionGuard, map_pipeline_error
 from request_codec import (
     AlignmentRequest,
     InvalidRequest,
-    MODE_ALIGN,
     MODE_ASR,
     MODE_CLOUD_HOTWORD,
     MODE_FA_ONLY,
@@ -52,6 +51,34 @@ DEFAULT_CONFIG = {
     "min_tail_sec": 30,         # 首尾 chunk 最短时长，过短则向前/后合并，避免残片让 FA 验证失效
     "language": "zh",
 }
+
+
+_COMMIT_ENV_NAMES = (
+    "ALIGN_SERVER_COMMIT",
+    "ALIGN_COMMIT",
+    "BUILD_COMMIT",
+    "GIT_COMMIT",
+    "COMMIT_SHA",
+    "SOURCE_COMMIT",
+    "APP_COMMIT",
+    "GIT_SHA",
+    "GIT_COMMIT_SHA",
+    "GITHUB_SHA",
+    "CI_COMMIT_SHA",
+    "BUILD_SHA",
+    "APP_COMMIT_SHA",
+    "ALIGNSERVER_COMMIT",
+    "COMMIT",
+)
+
+
+def _resolve_build_commit() -> str:
+    """运行时读取构建 commit；缺省稳定返回 ``unknown``。"""
+    for name in _COMMIT_ENV_NAMES:
+        value = (os.environ.get(name) or "").strip()
+        if value:
+            return value
+    return "unknown"
 
 
 def _default_pipeline_factory(config):
@@ -110,14 +137,22 @@ class AppRuntime:
         self.cloud_pipeline_instance = None
         self.guard = GpuExecutionGuard(registry=registry)
         self.tasks = task_store.TaskStore()
+        policy = getattr(env, "audio_url_policy", None)
+        max_workers = getattr(
+            policy,
+            "max_workers",
+            audio_url.DEFAULT_AUDIO_URL_MAX_WORKERS,
+        )
         self.audio_url_executor = ThreadPoolExecutor(
-            max_workers=4, thread_name_prefix="audio-url"
+            max_workers=max(1, int(max_workers)), thread_name_prefix="audio-url"
         )
         self.executor = executor.Executor(
             self.tasks, self.run_alignment_task, on_failure=self._log_task_failure
         )
         self.ws_operations = ws_operations.build_operations(
-            self.executor, _ws_download_chunks, _multipart_submit
+            self.executor,
+            _ws_download_chunks,
+            self._build_multipart_request,
         )
         self.ws_endpoint = ws_endpoint.WsEndpoint(self.ws_operations)
         self._log_boot_messages = None
@@ -137,6 +172,62 @@ class AppRuntime:
         self.cloud_pipeline_instance = cloud_pipeline_instance or pipeline_instance
         if capacity is not None:
             self.guard.initialize_capacity(capacity)
+
+    def ensure_request_supported(self, request: AlignmentRequest) -> None:
+        """请求级依赖检查：cloud_hotword 需要运行时配置百炼 API Key。
+
+        启动不再强制要求 Key；未配置时仅拒绝云端热词请求，本地纯 FA / 纯 ASR 仍可用。
+        """
+        if request.mode != MODE_CLOUD_HOTWORD:
+            return
+        key = (getattr(self.env, "dashscope_apikey", "") or "").strip()
+        if not key:
+            raise InvalidRequest(
+                "缺少百炼 API Key：cloud_hotword 模式需要配置 dashscope_apikey 或 DASHSCOPE_API_KEY。",
+                "invalid_request_error",
+            )
+
+    def _build_multipart_request(self, content_type: str, body: bytes) -> AlignmentRequest:
+        """WS multipart 提交与 HTTP 共用同一套请求级策略检查。"""
+        request = _multipart_submit(content_type, body)
+        try:
+            self.ensure_request_supported(request)
+        except InvalidRequest:
+            if os.path.exists(request.audio_path):
+                os.remove(request.audio_path)
+            raise
+        return request
+
+    def capabilities(self) -> dict:
+        """只读能力清单：字段名是跨服务协议的一部分，不可随意增删。"""
+        policy = getattr(self.env, "audio_url_policy", None)
+        ttl = getattr(
+            policy,
+            "dns_cache_ttl_seconds",
+            audio_url.DEFAULT_AUDIO_URL_DNS_CACHE_TTL_SECONDS,
+        )
+        max_workers = getattr(
+            policy,
+            "max_workers",
+            audio_url.DEFAULT_AUDIO_URL_MAX_WORKERS,
+        )
+        allowed_origins = getattr(policy, "allowed_origins", ()) or ()
+        allow_private_ips = bool(getattr(policy, "allow_private_ips", False))
+        key = (getattr(self.env, "dashscope_apikey", "") or "").strip()
+        return {
+            "service": "alignServer",
+            "commit": _resolve_build_commit(),
+            "alignModes": ["url", "upload"],
+            "dnsSingleFlightEnabled": True,
+            "dnsCacheTtlSec": ttl,
+            "audioUrlAllowedOriginsConfigured": bool(allowed_origins),
+            "audioUrlAllowPrivateIps": allow_private_ips,
+            "audioUrlMaxWorkers": int(max_workers),
+            "cloudHotwordConfigured": bool(key),
+        }
+
+    def query_tasks(self, task_ids: list[str]) -> list[dict]:
+        return [record.as_mapping() for record in self.tasks.query_many(task_ids)]
 
     def _log_task_failure(self, task_id: str, error: BaseException) -> None:
         runtime_observability.log_error(
@@ -162,19 +253,20 @@ class AppRuntime:
         except audio_url.AudioUrlError as error:
             raise InvalidRequest(str(error), "audio_url_error") from error
 
-    async def _run_pipeline(self, request: AlignmentRequest, req_id: str) -> dict:
+    async def _run_pipeline(
+        self, request: AlignmentRequest, req_id: str, prepared_cloud=None
+    ) -> dict:
         """按模式调用 pipeline，返回结果。各模式的区别只在调用哪个方法。"""
         if request.mode == MODE_CLOUD_HOTWORD:
+            if prepared_cloud is not None:
+                return await run_in_threadpool(
+                    self.cloud_pipeline_instance.process_prepared_audio,
+                    prepared_cloud,
+                    audio_path=request.audio_path,
+                    req_id=req_id,
+                )
             return await run_in_threadpool(
                 self.cloud_pipeline_instance.process_audio,
-                audio_path=request.audio_path,
-                reference_text=request.prompt,
-                language_code=request.language,
-                req_id=req_id,
-            )
-        if request.mode == MODE_ALIGN:
-            return await run_in_threadpool(
-                self.pipeline_instance.process_audio,
                 audio_path=request.audio_path,
                 reference_text=request.prompt,
                 language_code=request.language,
@@ -231,6 +323,7 @@ class AppRuntime:
         )
 
         try:
+            self.ensure_request_supported(request)
             if request.audio_url is not None:
                 log_line(f"⬇️ 拉取 audio_url | {audio_url.redact_url_for_log(request.audio_url)}")
                 try:
@@ -243,8 +336,35 @@ class AppRuntime:
                     raise
                 log_line(f"✅ audio_url 拉取完成 | 文件: {request.file_name or '(未命名)'}")
 
+            prepared_cloud = None
+            cloud_pipeline = self.cloud_pipeline_instance
+            can_split_cloud = (
+                request.mode == MODE_CLOUD_HOTWORD
+                and callable(getattr(cloud_pipeline, "prepare_audio", None))
+                and callable(getattr(cloud_pipeline, "process_prepared_audio", None))
+            )
+            if can_split_cloud:
+                log_line("☁️ 云端热词准备阶段（OSS 上传 / 云端 ASR 轮询，不占 GPU 槽位）")
+                try:
+                    prepared_cloud = await run_in_threadpool(
+                        cloud_pipeline.prepare_audio,
+                        audio_path=request.audio_path,
+                        reference_text=request.prompt,
+                        language_code=request.language,
+                        req_id=req_id,
+                    )
+                except InvalidRequest:
+                    raise
+                except Exception as error:
+                    log_line(
+                        f"⛔ 云端热词准备阶段失败 | {type(error).__name__}: {error}",
+                        "error",
+                    )
+                    raise map_pipeline_error(error, request.file_name) from error
+                log_line("✅ 云端热词准备阶段完成")
+
             async def _work():
-                return await self._run_pipeline(request, req_id)
+                return await self._run_pipeline(request, req_id, prepared_cloud=prepared_cloud)
 
             result = await self.guard.execute(
                 req_id,
@@ -350,7 +470,11 @@ def create_app(
         task_id: str,
         file: UploadFile | None = File(default=None, description="要处理的音频文件（与 audio_url 二选一）"),
         audio_url: str = Form(default=None, description="音频下载链接（与 file 二选一；给出时优先从链接下载）"),
-        model: str = Form(..., description="必须指定合法的 ASR、ASR+ForcedAligner 或 ForcedAligner 模型名称"),
+        model: str = Form(..., description="必须指定合法的 ASR、ForcedAligner 或云端热词模型名称"),
+        align_mode: str = Form(
+            default=None,
+            description="显式对齐模式：fa_only 或 cloud_hotword；缺省按 model 推断",
+        ),
         prompt: str = Form(default="", description="对齐模式(FA)必填，纯ASR模式选填/忽略"),
         response_format: str = Form(default="json", description="支持 json 或 verbose_json"),
         language: str = Form(default=None, description="语言"),
@@ -374,6 +498,7 @@ def create_app(
             temperature=temperature,
             top_p=top_p,
             n=n,
+            align_mode=align_mode,
         )
         submitted_url = normalize_audio_url(audio_url)
         audio = None
@@ -382,11 +507,32 @@ def create_app(
             if submitted_url is None and file is not None:
                 audio = await file.read()
             request = load_request(audio, file_name, form, audio_url=submitted_url)
+            try:
+                runtime.ensure_request_supported(request)
+            except InvalidRequest:
+                if os.path.exists(request.audio_path):
+                    os.remove(request.audio_path)
+                raise
         except InvalidRequest as error:
             return _rejection_response(error, file_name)
 
         record = await runtime.executor.submit(final_task_id, request)
         return {"task_id": record.task_id, "status": record.status}
+
+    @app.get("/v1/capabilities")
+    def capabilities():
+        """只读能力清单，供协调层/客户端按当前服务能力分派请求。"""
+        return runtime.capabilities()
+
+    @app.post("/v1/audio/async/status/batch")
+    def batch_check_alignment_status(body: dict):
+        """批量查询：任务号在请求体里，返回顺序与请求一致。"""
+        task_ids = (body or {}).get("task_ids", [])
+        if not isinstance(task_ids, list):
+            raise HTTPException(status_code=400, detail="task_ids must be a list")
+        if len(task_ids) == 0:
+            return {"results": []}
+        return {"results": runtime.query_tasks(task_ids)}
 
     @app.get("/v1/audio/async/status/{task_id}")
     def check_alignment_status(task_id: str):

@@ -8,6 +8,11 @@
 - 查询 `query` / `query_many`：按任务号取状态与结果。
 - 等待 `wait`：给暂时仍走同步形态的入口用，等某任务到达终态再返回。
   新入口不得依赖它。
+
+同一 task_id 同时只跑一个执行体：运行期间再次提交只更新任务表里的最新载荷
+与 generation，由当前执行体在一轮结束后接力读取并执行最新载荷。失败轮次若
+已有更新 generation 排队，同样继续接力，不吞掉新提交；旧 generation 的迟到
+终态写入由 `TaskStore` 的 CAS 自动忽略。
 """
 
 import asyncio
@@ -22,10 +27,11 @@ TERMINAL_STATUSES = (task_store.SUCCESS, task_store.FAILED)
 TaskRunner = Callable[[str, object], Awaitable[str | None]]
 """任务体：给定任务号与载荷，执行到结束并返回结果。
 
-返回字符串即本轮结果，执行器写入 success 终态；返回 None 表示本次执行体
-未取得任务所有权（例如同一 task_id 已在执行，本次请求体已排队待重跑），
-执行器不写终态，避免覆盖正在运行或排队的任务。抛异常即失败，执行器把
-异常原因写进 error，再交给 `on_failure` 记录日志。
+返回字符串即本轮结果，执行器按本轮 generation 写入 success 终态；返回 None
+表示本轮未产出结果（例如未取得任务所有权），执行器撤回本轮 running 标记，
+不写终态。抛异常即失败，执行器按本轮 generation 写 failed，再交给
+`on_failure` 记录日志；若此时已有更新 generation 的排队载荷，则继续接力执行
+最新载荷。
 """
 
 
@@ -43,11 +49,16 @@ class Executor:
         self._on_failure = on_failure or (lambda task_id, error: None)
         self._background: set[asyncio.Task] = set()
         """执行中的后台任务。持有引用，防止被垃圾回收提前取消。"""
+        self._active_runners: dict[str, asyncio.Task] = {}
+        """task_id → 当前活跃执行体。同任务号新提交只排队不另起执行体。
+
+        按执行体身份记账，旧执行体的收尾回调不能清掉新执行体的标记。
+        """
 
     async def submit(self, task_id: str, payload: object) -> TaskRecord:
         """写入待执行并派发，立刻返回。同任务号重复提交即重置并重新派发。"""
         self._store.submit(task_id, payload)
-        self._dispatch(task_id)
+        self._ensure_runner(task_id)
         return self._store.query(task_id)
 
     def query(self, task_id: str) -> TaskRecord:
@@ -69,30 +80,49 @@ class Executor:
         while self._background:
             await asyncio.gather(*list(self._background), return_exceptions=True)
 
+    def _ensure_runner(self, task_id: str) -> None:
+        if task_id in self._active_runners:
+            return
+        self._dispatch(task_id)
+
     def _dispatch(self, task_id: str) -> None:
         background = asyncio.ensure_future(self._execute(task_id))
+        self._active_runners[task_id] = background
         self._background.add(background)
-        background.add_done_callback(self._background.discard)
+        background.add_done_callback(lambda task: self._on_runner_done(task_id, task))
+
+    def _on_runner_done(self, task_id: str, task: asyncio.Task) -> None:
+        self._background.discard(task)
+        if self._active_runners.get(task_id) is not task:
+            return
+        del self._active_runners[task_id]
+        if not task.cancelled() and self._store.has_pending_payload(task_id):
+            self._ensure_runner(task_id)
 
     async def _execute(self, task_id: str) -> None:
-        payload = self._store.payload(task_id)
-        if payload is None:
-            # 同任务号被重复提交时，先到者可能已经取走了载荷。后到者取不到就不再执行，
-            # 由持有载荷的那个执行体跑完写终态。
-            return
-        previous = self._store.mark_running(task_id)
-        try:
-            result = await self._run(task_id, payload)
-        except BaseException as error:
-            self._store.fail(task_id, failure_message_of(error), failure_code_of(error))
-            self._on_failure(task_id, error)
-            return
-        if result is None:
-            # 任务体未取得所有权（如 ALREADY_RUNNING）：不拥有终态，不能写结果。
-            # 撤回自己临时写入的 running，避免覆盖先到者并发写入的终态。
-            self._store.rollback_running(task_id, previous)
-            return
-        self._store.finish(task_id, result)
+        while True:
+            claimed = self._store.claim_pending(task_id)
+            if claimed is None:
+                return
+            generation, payload = claimed
+            try:
+                result = await self._run(task_id, payload)
+            except BaseException as error:
+                applied = self._store.fail(
+                    task_id,
+                    failure_message_of(error),
+                    failure_code_of(error),
+                    generation=generation,
+                )
+                if applied:
+                    self._on_failure(task_id, error)
+                if isinstance(error, asyncio.CancelledError):
+                    raise
+                continue
+            if result is None:
+                self._store.release_running(task_id, generation)
+                continue
+            self._store.finish(task_id, result, generation=generation)
 
 
 def failure_code_of(error: BaseException) -> str:

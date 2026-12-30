@@ -274,26 +274,17 @@ class RebuildWordsFromGroundTruthTests(unittest.TestCase):
                 self.assertEqual([w["text"] for w in valid], expected_valid)
 
 
-class PipelineDelegationTests(unittest.TestCase):
-    """pipeline 依赖重，不能直接 import；检查方法确实委托到已测的纯函数。"""
+class FaOnlyRunnerDelegationTests(unittest.TestCase):
+    """纯 FA 运行器使用已测的纯函数重建词流，不再保留旧的按序号硬套实现。"""
 
-    def test_pipeline_rebuild_delegates_to_fa_word_rebuild(self):
+    def test_fa_only_runner_uses_rebuild_words_from_ground_truth(self):
         project_root = Path(__file__).resolve().parent.parent
-        source = (project_root / "pipeline.py").read_text(encoding="utf-8")
+        source = (project_root / "fa_only_runner.py").read_text(encoding="utf-8")
 
-        self.assertIn(
-            "from fa_word_rebuild import rebuild_words_from_ground_truth",
-            source,
-        )
-        start = source.index("def _rebuild_words_from_ground_truth(")
-        body = source[start:source.index("\n    def ", start + 1)]
-        self.assertIn(
-            "return rebuild_words_from_ground_truth(ground_truth, fa_words, lang)",
-            body,
-        )
-        # 回归守门：旧的 `\w+|[^\w]` 按序号硬套实现不得被加回。
-        self.assertNotIn(r"re.findall(r'\w+|[^\w]'", body)
-
+        self.assertIn("from fa_word_rebuild import rebuild_words_from_ground_truth", source)
+        self.assertIn("rebuild_words_from_ground_truth(", source)
+        self.assertIn("disjoint_fa_res", source)
+        self.assertNotIn(r"re.findall(r'\w+|[^\w]'", source)
 
 if __name__ == "__main__":
     unittest.main()

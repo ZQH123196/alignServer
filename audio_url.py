@@ -39,6 +39,8 @@ DEFAULT_AUDIO_URL_TOTAL_TIMEOUT_SECONDS = 300
 DEFAULT_AUDIO_URL_MAX_BYTES = 32 * 1024 * 1024
 DEFAULT_AUDIO_URL_ALLOW_PRIVATE_IPS = False
 DEFAULT_AUDIO_URL_DNS_CACHE_TTL_SECONDS = 60.0
+DEFAULT_AUDIO_URL_MAX_WORKERS = 4
+DEFAULT_DNS_RESOLUTION_TIMEOUT_SECONDS = 5.0
 _AUDIO_URL_DNS_CACHE_TTL_ENV = "AUDIO_URL_DNS_CACHE_TTL_SEC"
 _DNS_RETRY_BACKOFF_SECONDS = (0.15, 0.35)
 _DNS_TRANSIENT_ERRNOS = frozenset(
@@ -69,13 +71,16 @@ class AudioUrlPolicy:
     max_bytes: int
     total_timeout_seconds: int = DEFAULT_AUDIO_URL_TOTAL_TIMEOUT_SECONDS
     allow_private_ips: bool = DEFAULT_AUDIO_URL_ALLOW_PRIVATE_IPS
+    dns_cache_ttl_seconds: float = DEFAULT_AUDIO_URL_DNS_CACHE_TTL_SECONDS
+    max_workers: int = DEFAULT_AUDIO_URL_MAX_WORKERS
 
     def describe(self) -> str:
         origins = ", ".join(self.allowed_origins) if self.allowed_origins else "(空：拒绝全部 audio_url)"
         allow_private = "true" if self.allow_private_ips else "false"
         return (
             f"AUDIO_URL 白名单={origins} 允许私网IP={allow_private} 超时={self.timeout_seconds}s "
-            f"总时长={self.total_timeout_seconds}s 最大字节={self.max_bytes}"
+            f"总时长={self.total_timeout_seconds}s 最大字节={self.max_bytes} "
+            f"DNS缓存TTL={self.dns_cache_ttl_seconds}s 并发={self.max_workers}"
         )
 
 
@@ -287,11 +292,19 @@ class SingleFlightDnsResolver:
         clock=None,
         sleep_fn=None,
         ttl_fn=None,
+        resolution_timeout_seconds: float = DEFAULT_DNS_RESOLUTION_TIMEOUT_SECONDS,
+        resolution_budget_seconds: float | None = None,
     ) -> None:
         self._query_fn = query_fn or (lambda host, port: _query_dns_addresses(host, port))
         self._clock = clock or (lambda: time.monotonic())
         self._sleep_fn = sleep_fn or (lambda delay: time.sleep(delay))
         self._ttl_fn = ttl_fn or (lambda: _dns_cache_ttl_seconds())
+        budget = (
+            resolution_timeout_seconds
+            if resolution_budget_seconds is None
+            else resolution_budget_seconds
+        )
+        self._resolution_timeout_seconds = max(0.0, float(budget))
         self._lock = threading.Lock()
         self._cache: dict[tuple[str, int], _DnsCacheEntry] = {}
         self._inflight: dict[tuple[str, int], _DnsResolutionFlight] = {}
@@ -334,12 +347,13 @@ class SingleFlightDnsResolver:
         flight: _DnsResolutionFlight,
         deadline: float | None,
     ) -> tuple[str, ...]:
-        if deadline is not None:
-            remaining = deadline - self._clock()
-            if remaining <= 0 or not flight.event.wait(remaining):
-                raise AudioUrlError(f"audio_url 主机解析超时（超过总时长上限）: {host}")
-        else:
-            flight.event.wait()
+        if not flight.event.is_set():
+            if deadline is not None:
+                remaining = deadline - self._clock()
+                if remaining <= 0 or not flight.event.wait(remaining):
+                    raise AudioUrlError(f"audio_url 主机解析超时（超过总时长上限）: {host}")
+            else:
+                flight.event.wait()
         if flight.error is not None:
             raise flight.error
         if flight.addresses is None:
@@ -374,31 +388,52 @@ class SingleFlightDnsResolver:
                 is_leader = True
             else:
                 is_leader = False
-        if not is_leader:
-            return self._await_flight(host, flight, deadline)
+        if is_leader:
+            self._start_flight(host, port, key, flight)
+        return self._await_flight(host, flight, deadline)
 
-        try:
-            addresses = self._resolve_with_retry(host, port, deadline=deadline)
-        except BaseException as error:
-            flight.error = error
+    def _start_flight(
+        self,
+        host: str,
+        port: int,
+        key: tuple[str, int],
+        flight: _DnsResolutionFlight,
+    ) -> None:
+        """在后台线程完成共享解析：解析预算与任何调用者的等待 deadline 无关。
+
+        leader 即使等不及自己的 deadline 返回超时，后台解析仍会跑完并写缓存、
+        唤醒其他等待者；短 deadline 不会截断同主机共享的单飞解析。
+        """
+        def run() -> None:
+            try:
+                budget_deadline = self._clock() + self._resolution_timeout_seconds
+                addresses = self._resolve_with_retry(host, port, deadline=budget_deadline)
+            except BaseException as error:
+                flight.error = error
+                with self._lock:
+                    if self._inflight.get(key) is flight:
+                        self._inflight.pop(key, None)
+                flight.event.set()
+                return
+
+            flight.addresses = addresses
             with self._lock:
                 if self._inflight.get(key) is flight:
                     self._inflight.pop(key, None)
+                current_ttl = self._ttl_fn()
+                if current_ttl > 0:
+                    self._cache[key] = _DnsCacheEntry(
+                        expires_at=self._clock() + current_ttl,
+                        addresses=addresses,
+                    )
             flight.event.set()
-            raise
 
-        flight.addresses = addresses
-        with self._lock:
-            if self._inflight.get(key) is flight:
-                self._inflight.pop(key, None)
-            current_ttl = self._ttl_fn()
-            if current_ttl > 0:
-                self._cache[key] = _DnsCacheEntry(
-                    expires_at=self._clock() + current_ttl,
-                    addresses=addresses,
-                )
-        flight.event.set()
-        return addresses
+        thread = threading.Thread(
+            target=run,
+            name="audio-url-dns",
+            daemon=True,
+        )
+        thread.start()
 
 
 _DEFAULT_DNS_RESOLVER = SingleFlightDnsResolver()
@@ -419,10 +454,8 @@ def _dns_cache_ttl_seconds() -> float:
         ttl = float(raw)
     except ValueError:
         return DEFAULT_AUDIO_URL_DNS_CACHE_TTL_SECONDS
-    if not math.isfinite(ttl):
+    if not math.isfinite(ttl) or ttl < 0:
         return DEFAULT_AUDIO_URL_DNS_CACHE_TTL_SECONDS
-    if ttl <= 0:
-        return 0.0
     return ttl
 
 

@@ -1,4 +1,4 @@
-"""纯 ForcedAligner 运行器：零 VAD / ASR / Epitran 依赖。
+"""纯 ForcedAligner 运行器：零 VAD / ASR 依赖。
 
 ADR-0071 主投产路径：整段音频与整章文本各一份，原样交给 FA 对齐与词流重建。
 只校验输入非纯空与音频时长上限，不做任何文本清洗或边界推断。

@@ -286,6 +286,39 @@ def test_submit_rejects_task_id_that_normalizes_to_empty():
         _run(operations["submit"]("req-1", {"task_id": "../x.wav"}, b"{}"))
 
 
+def test_delete_operation_is_registered_only_when_callback_is_injected():
+    """未注入删除回调的服务不暴露 delete；注入后按协议调用并回传删除结果。"""
+    assert "delete" not in _operations()
+
+    calls = []
+
+    def delete_artifact(task_id):
+        calls.append(task_id)
+        return [f"{task_id}.opus"]
+
+    operations = ws_operations.build_operations(
+        _executor(),
+        lambda path: [],
+        normalize_task_id=lambda raw: raw.strip(),
+        delete_artifact=delete_artifact,
+    )
+    answer = _call(operations, "delete", {"task_id": " t-1 "})
+
+    assert calls == ["t-1"]
+    assert answer == {"text": {"task_id": "t-1", "deleted": ["t-1.opus"]}}
+
+
+def test_delete_rejects_missing_task_id():
+    operations = ws_operations.build_operations(
+        _executor(),
+        lambda path: [],
+        delete_artifact=lambda task_id: [],
+    )
+
+    with pytest.raises(ValueError):
+        _call(operations, "delete", {})
+
+
 def test_submit_keeps_raw_task_id_when_no_normalizer_is_injected():
     """未注入归一化回调时行为不变，任务号原样进入执行器。"""
     store = task_store.TaskStore()

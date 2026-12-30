@@ -19,13 +19,14 @@ from cloud_language import resolve_language as resolve_cloud_language
 from utils import normalize_multipart_line_endings, with_chapter_identity
 
 MODE_ASR = "ASR"
-MODE_ALIGN = "ASR+ForcedAligner"
 MODE_FA_ONLY = "ForcedAligner"
 MODE_CLOUD_HOTWORD = "CloudHotword"
 
-VALID_ALIGNMENT_MODELS = [
-    "Qwen/Qwen3-ASR-0.6B + Qwen/Qwen3-ForcedAligner-0.6B",
-]
+ALIGN_MODE_VALUES = {
+    "fa_only": MODE_FA_ONLY,
+    "cloud_hotword": MODE_CLOUD_HOTWORD,
+}
+
 VALID_FA_ONLY_MODELS = [
     "Qwen/Qwen3-ForcedAligner-0.6B",
 ]
@@ -51,6 +52,7 @@ class TranscriptionForm:
     temperature: float | None = None
     top_p: float | None = None
     n: int | None = None
+    align_mode: str | None = None
 
 
 @dataclass(frozen=True)
@@ -138,27 +140,32 @@ def load_request(
     `audio_url` 优先于上传文件；两者皆空即 400。
     """
     model = form.model
-    is_alignment_mode = model in VALID_ALIGNMENT_MODELS
-    is_fa_only_mode = model in VALID_FA_ONLY_MODELS
-    is_cloud_hotword_mode = model in VALID_CLOUD_HOTWORD_MODELS
-
-    if is_cloud_hotword_mode:
-        mode = MODE_CLOUD_HOTWORD
-    elif is_alignment_mode:
-        mode = MODE_ALIGN
-    elif is_fa_only_mode:
-        mode = MODE_FA_ONLY
-    else:
-        mode = MODE_ASR
-
     valid_models = (
-        VALID_ALIGNMENT_MODELS
-        + VALID_FA_ONLY_MODELS
+        VALID_FA_ONLY_MODELS
         + VALID_ASR_MODELS
         + VALID_CLOUD_HOTWORD_MODELS
     )
     if model not in valid_models:
         raise InvalidRequest(f"Bad Request: Unsupported model '{model}'.", "invalid_request_error")
+
+    if model in VALID_CLOUD_HOTWORD_MODELS:
+        mode = MODE_CLOUD_HOTWORD
+    elif model in VALID_FA_ONLY_MODELS:
+        mode = MODE_FA_ONLY
+    else:
+        mode = MODE_ASR
+
+    # 显式 align_mode 优先于按模型推断；缺省/空串保持旧请求的向后兼容。
+    explicit_align_mode = (form.align_mode or "").strip().lower()
+    if explicit_align_mode:
+        if explicit_align_mode not in ALIGN_MODE_VALUES:
+            raise InvalidRequest(
+                f"Bad Request: Unsupported align_mode '{form.align_mode}'. "
+                "Supported values are 'fa_only' and 'cloud_hotword'.",
+                "invalid_request_error",
+            )
+        mode = ALIGN_MODE_VALUES[explicit_align_mode]
+    is_cloud_hotword_mode = mode == MODE_CLOUD_HOTWORD
 
     prompt = normalize_multipart_line_endings(form.prompt)
     if is_cloud_hotword_mode:
@@ -342,5 +349,6 @@ def _multipart_submit(content_type: str, body: bytes) -> AlignmentRequest:
         temperature=_optional_number(fields, "temperature", float),
         top_p=_optional_number(fields, "top_p", float),
         n=_optional_number(fields, "n", int),
+        align_mode=fields.get("align_mode"),
     )
     return load_request(audio, file_name, form, audio_url=fields.get("audio_url"))

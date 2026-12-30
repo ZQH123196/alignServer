@@ -2,6 +2,8 @@ import os
 import re
 import time
 import unicodedata
+from dataclasses import dataclass
+
 import requests
 
 import Levenshtein
@@ -25,11 +27,11 @@ from term_selection import select_hotword_terms
 from align_errors import AudioDefectError
 from audio_loader import load_mono_16k
 from cloud_language import LANGUAGE_ALIASES, SUPPORTED_LANGUAGES, resolve_language
-from language_maps import is_text_character
+from fa_word_rebuild import _is_kept_char, iter_space_lang_pieces
 from runtime_observability import log, log_info, log_warn, log_error, log_block
 
-# 繁简转换只在本文件之外的 pipeline 分支使用；本分支的 norm 下标必须与切块同源，
-# 故这里不再做 zhconv 改写（改写会改变文本长度，正是 2026-10-18 第 44 章漂移的成因）。
+# 本分支的 norm 下标必须与切块同源，故不做任何会改变文本长度的字形改写
+#（改写会改变文本长度，正是 2026-10-18 第 44 章漂移的成因）。
 
 # Cloud ASR (qwen-audio-3.1-asr-flash-filetrans 等) 的语言代码契约。
 # 来源：https://platform.qianwenai.com/docs/api-reference/speech-recognition/fun-asr-recording/restful-api
@@ -49,6 +51,9 @@ from runtime_observability import log, log_info, log_warn, log_error, log_block
 DASHSCOPE_BASE = "https://dashscope.aliyuncs.com/api/v1"
 CLOUD_ASR_MODEL = "qwen-audio-3.1-asr-flash-filetrans"
 CLOUD_ASR_ENDPOINT = f"{DASHSCOPE_BASE}/services/audio/asr/transcription"
+CLOUD_HTTP_CONNECT_TIMEOUT_SECONDS = 10
+CLOUD_HTTP_READ_TIMEOUT_SECONDS = 60
+CLOUD_HTTP_TIMEOUT = (CLOUD_HTTP_CONNECT_TIMEOUT_SECONDS, CLOUD_HTTP_READ_TIMEOUT_SECONDS)
 
 HOTWORD_WEIGHT = 4
 ANCHOR_GAP_WARN_MS = 60_000
@@ -66,11 +71,9 @@ TAIL_TEXT_CAPACITY_FACTOR = 1.8
 # `_enforce_seam_monotonicity` 的说明）。回退在该阈值内视为正常抖动，钳制并 WARN；
 # 超过阈值判定为锚点错位或 FA 对齐漂移，Fail-Fast 抛错。
 #
-# 另外两条链路（pipeline 的本地 ASR+FA、纯 FA）按 IPA 游标切文本，每段只对齐一次，
-# 不存在同一段文本的两次估边，因此不套本阈值，只在末尾做点态单调校验。
-# **两条链路的边界行为不同是有意为之**：压平的前提是重叠来自「同一段文本被对齐两次」，
-# 不是把任何边界偏差都吸收掉。本仓投产的只有热词这一条；将来若要启用那两条，
-# 先决定用哪条不变式，再谈共用。
+# 纯 FA 链路整章只对齐一次，不存在同一段文本的两次估边，因此不套本阈值，
+# 只在末尾做点态单调校验。**两条链路的边界行为不同是有意为之**：压平的前提是
+# 重叠来自「同一段文本被对齐两次」，不是把任何边界偏差都吸收掉。
 SEAM_JITTER_MAX_SEC = FA_BOUNDARY_JITTER_SEC
 
 # chunk 音频窗口两端各留余量，让 FA 的文本有落点，消除「末端差 0.2s」这类纯
@@ -327,10 +330,23 @@ def norm_for_match(s, lang):
     return norm_for_match_with_map(s, lang)[0]
 
 
+def _configured_dashscope_api_key():
+    """读取当前百炼 Key；启动未完成时回退环境变量，避免配置读取错误掩盖真实原因。"""
+    try:
+        key = server_env().dashscope_apikey
+    except Exception:
+        key = os.environ.get("dashscope_apikey") or os.environ.get("DASHSCOPE_API_KEY") or ""
+    return (key or "").strip()
+
+
 def _upload_oss(local_path, req_id="Unknown"):
     api_key = server_env().dashscope_apikey
     policy_url = f"{DASHSCOPE_BASE}/uploads?action=getPolicy&model={CLOUD_ASR_MODEL}"
-    resp = requests.get(policy_url, headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"})
+    resp = requests.get(
+        policy_url,
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        timeout=CLOUD_HTTP_TIMEOUT,
+    )
     resp.raise_for_status()
     policy = resp.json().get("data", {})
 
@@ -353,7 +369,12 @@ def _upload_oss(local_path, req_id="Unknown"):
 
     f = open(local_path, "rb")
     try:
-        upload_resp = requests.post(policy["upload_host"], data=data, files={"file": (filename, f)})
+        upload_resp = requests.post(
+            policy["upload_host"],
+            data=data,
+            files={"file": (filename, f)},
+            timeout=CLOUD_HTTP_TIMEOUT,
+        )
     finally:
         f.close()
     if upload_resp.status_code != 200:
@@ -388,6 +409,7 @@ def _submit_cloud_asr(file_url, lang, vocabulary, req_id="Unknown"):
             "X-DashScope-Async": "enable",
             "X-DashScope-OssResourceResolve": "enable",
         },
+        timeout=CLOUD_HTTP_TIMEOUT,
     )
     resp.raise_for_status()
     result = resp.json()
@@ -405,6 +427,7 @@ def _poll_cloud_asr(task_id, req_id="Unknown", timeout_sec=600):
         resp = requests.get(
             f"{DASHSCOPE_BASE}/tasks/{task_id}",
             headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            timeout=CLOUD_HTTP_TIMEOUT,
         )
         resp.raise_for_status()
         query = resp.json()
@@ -422,7 +445,7 @@ def _poll_cloud_asr(task_id, req_id="Unknown", timeout_sec=600):
                 url = output.get("transcription_url", "")
             if not url:
                 raise RuntimeError(f"Cloud ASR SUCCEEDED 但无 transcription_url: {output}")
-            tr_resp = requests.get(url)
+            tr_resp = requests.get(url, timeout=CLOUD_HTTP_TIMEOUT)
             tr_resp.raise_for_status()
             log_info(f"Cloud ASR 转写完成 | task_id={task_id}", req_id=req_id)
             return tr_resp.json()
@@ -716,6 +739,18 @@ def format_coverage_diagnosis(
     return "\n".join(lines)
 
 
+@dataclass(frozen=True)
+class CloudHotwordPrepared:
+    """云端 ASR 准备阶段产物：网络 IO 已在 GPU 槽位之外完成。"""
+
+    run_lang: str
+    clean_reference_text: str
+    reference_norm: str
+    ref_idx_map: list
+    terms: list
+    transcription: dict
+
+
 class CloudHotwordAlignPipeline:
     """Cloud ASR (hotword-anchored pathfinding) + local FA alignment pipeline.
 
@@ -729,8 +764,16 @@ class CloudHotwordAlignPipeline:
         self.fa_lock = fa_lock
         self.config = config
 
-    def process_audio(self, audio_path, reference_text, language_code=None, req_id="Unknown"):
-        pipeline_start_time = time.time()
+    def prepare_audio(self, audio_path, reference_text, language_code=None, req_id="Unknown"):
+        """准备阶段：选词并完成 OSS 上传 + 云端 ASR 提交/轮询。
+
+        本阶段只做网络 IO 与纯文本计算，不加载音频、不触碰 FA / GPU。
+        缺少百炼 API Key 时在发起任何网络请求前直接拒绝。
+        """
+        if not _configured_dashscope_api_key():
+            raise ValueError(
+                "缺少百炼 API Key：cloud_hotword 模式需要配置 dashscope_apikey 或 DASHSCOPE_API_KEY。"
+            )
         run_lang = resolve_language(language_code or self.config.get("language", "zh"))
 
         clean_reference_text = re.sub(r'[ \t\r\f\v]+', ' ', reference_text).strip()
@@ -761,6 +804,25 @@ class CloudHotwordAlignPipeline:
         file_url = _upload_oss(audio_path, req_id)
         task_id = _submit_cloud_asr(file_url, run_lang, vocabulary, req_id)
         transcription = _poll_cloud_asr(task_id, req_id)
+
+        return CloudHotwordPrepared(
+            run_lang=run_lang,
+            clean_reference_text=clean_reference_text,
+            reference_norm=reference_norm,
+            ref_idx_map=ref_idx_map,
+            terms=terms,
+            transcription=transcription,
+        )
+
+    def process_prepared_audio(self, prepared, audio_path, req_id="Unknown"):
+        """计算阶段：使用已完成的云端转写做覆盖率校验、切块与本地 FA。"""
+        pipeline_start_time = time.time()
+        run_lang = prepared.run_lang
+        clean_reference_text = prepared.clean_reference_text
+        reference_norm = prepared.reference_norm
+        ref_idx_map = prepared.ref_idx_map
+        terms = prepared.terms
+        transcription = prepared.transcription
 
         words = _extract_words(transcription)
         asr_text = _transcript_text(transcription)
@@ -1205,6 +1267,16 @@ class CloudHotwordAlignPipeline:
 
         return verbose_json
 
+    def process_audio(self, audio_path, reference_text, language_code=None, req_id="Unknown"):
+        """兼容入口：串联准备阶段与计算阶段。"""
+        prepared = self.prepare_audio(
+            audio_path,
+            reference_text,
+            language_code=language_code,
+            req_id=req_id,
+        )
+        return self.process_prepared_audio(prepared, audio_path, req_id=req_id)
+
     def _assert_fa_timestamps(self, fa_res, chunk_start, chunk_end, chunk_idx, req_id):
         try:
             overflow = validate_fa_timestamps_in_chunk(fa_res, chunk_start, chunk_end)
@@ -1223,7 +1295,7 @@ class CloudHotwordAlignPipeline:
         """强制跨 chunk 输出时间单调，并保证相邻词条的时间区间不重叠。
 
         只用于热词分块链路：只有这条链路按热词锚点切出重叠文本、把同一段对齐两次。
-        pipeline 的本地 ASR+FA 与纯 FA 按游标切文本、每段只对齐一次，不调用本方法。
+        纯 FA 链路按文本只对齐一次，不调用本方法。
 
         重叠区由前一个 chunk 输出，但紧随其后的词（典型为标点，继承当前块 FA 的前词
         end）来自当前 chunk 的对齐，两者存在毫秒级差异，块边界处可能出现小幅时间回退。
@@ -1280,29 +1352,25 @@ class CloudHotwordAlignPipeline:
         log_info(f"✅ 字幕时间戳校验通过 | {len(words)} 个词条时间单调且满足 start <= end", req_id=req_id)
 
     def _tokenize_reference(self, ground_truth, lang):
-        r"""按语言切参考文本 token，返回 (tokens, is_valid_token)。
+        r"""按 FA 的有效词切分参考文本 token，返回 (tokens, is_valid_token)。
 
         token 切分是**唯一来源**：rebuild、trim、块诊断、修复四处必须用同一套切法，
         否则「有效 token 数」在三处各有各的答案，判据互相对不上。
 
-        切法（与客户端 `repairWordTimestamps` 同构，改一侧必须同批改另一侧）：
-        - zh：逐字符（CJK 一字一 token）
-        - 其他：`\w+|[^\w]`，单词 + 单个标点
+        切分直接复用 `fa_word_rebuild.iter_space_lang_pieces`，与 FA 的
+        `tokenize_space_lang` 逐项对齐：CJK 逐字，空白分词语言按 FA 的
+        `clean_token` 规则保留词内撇号/连字符/破折号；被 FA 剔除的标点、空白与
+        符号各自成无时间 token，显示 token 按顺序拼接严格等于原文。
 
-        「有效」= 可发音，用 Unicode 类别判定，不靠 ASCII 白名单：任何脚本的字母/数字
-        都算（`isalnum` 覆盖 CJK、假名、西里尔），其余（标点、空白、符号）不算 ——
-        标点不占时间，继承前一个有效 token 的 end。
+        `is_valid_token` 对应 FA 是否产出词（fa_text is not None）：ASCII 单引号
+        被 FA 保留为有效字符，不能只看 `is_text_character`。
         """
-        if lang == "zh":
-            tokens = list(ground_truth)
+        pieces = list(iter_space_lang_pieces(ground_truth))
+        tokens = [display for display, _ in pieces]
+        valid_tokens = {display for display, fa_text in pieces if fa_text is not None}
 
-            def is_valid_token(tok):
-                return is_text_character(tok)
-        else:
-            tokens = re.findall(r'\w+|[^\w]', ground_truth, re.UNICODE)
-
-            def is_valid_token(tok):
-                return bool(tok) and is_text_character(tok[0])
+        def is_valid_token(tok):
+            return tok in valid_tokens
 
         return tokens, is_valid_token
 
@@ -1622,8 +1690,8 @@ class CloudHotwordAlignPipeline:
 
         ## 为什么必须按词锚，不能按序号贴
 
-        FA 的输出单位是**词**，不是字。`1500` 在 FA 词表里是一个词，参考文本按字切成
-        四个 token。按序号硬贴时，该词之后每个 token 都错位一个词，块尾若干 token 拿不到
+        FA 的输出单位是**词**，不是字。`1500` 在 FA 词表里是一个词，旧实现把参考文本
+        按字切成四个 token；按序号硬贴时，该词之后每个 token 都错位一个词，块尾若干 token 拿不到
         词、落成零时长。2026-10-27 实测：三章 54 块里 15 块因此被判 `fa-short`，进而整章
         作废、回退重跑 tts —— 而音频本身是对的。
 
@@ -1644,7 +1712,7 @@ class CloudHotwordAlignPipeline:
         tokens, is_valid_token = self._tokenize_reference(ground_truth, lang)
 
         def is_valid_char(ch):
-            return is_text_character(ch)
+            return _is_kept_char(ch)
 
         # 第一趟：逐词定位，把每个词的时间摊给它覆盖的字符
         char_time = [None] * len(ground_truth)

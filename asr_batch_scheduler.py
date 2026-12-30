@@ -1,6 +1,6 @@
 """ASR 动态批处理调度与采样参数构造。
 
-独立成模块后可不加载 Silero VAD、Epitran 或完整 pipeline 栈，
+独立成模块后可不加载 Silero VAD 或完整 pipeline 栈，
 用假模型在无 GPU 环境直接单测动态攒批、按采样签名分桶、背压分批与异常传播。
 """
 

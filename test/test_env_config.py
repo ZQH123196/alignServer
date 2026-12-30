@@ -57,11 +57,15 @@ class EnvConfigTests(unittest.TestCase):
             (path / "config.json").write_text("{}")
         return str(path)
 
-    def test_missing_dashscope_key_rejects_startup(self):
-        # Act & Assert
-        with self.assertRaises(StartupConfigError) as ctx:
-            self._load(dashscope_apikey=None)
-        self.assertIn("dashscope_apikey", "；".join(ctx.exception.problems))
+    def test_missing_dashscope_key_allows_startup_and_describes_unconfigured(self):
+        # Act
+        env = self._load(dashscope_apikey=None)
+
+        # Assert：启动不再因缺 Key 失败；日志明确未配置且不泄密
+        self.assertEqual(env.dashscope_apikey, "")
+        described = "；".join(env.describe())
+        self.assertIn("百炼 Key=未配置", described)
+        self.assertNotIn("sk-", described)
 
     def test_uppercase_dashscope_key_alias_is_accepted(self):
         # Act
@@ -103,9 +107,13 @@ class EnvConfigTests(unittest.TestCase):
         self.assertEqual(env.audio_url_policy.timeout_seconds, 60)
         self.assertEqual(env.audio_url_policy.total_timeout_seconds, 300)
         self.assertEqual(env.audio_url_policy.max_bytes, 32 * 1024 * 1024)
+        self.assertEqual(env.audio_url_policy.dns_cache_ttl_seconds, 60.0)
+        self.assertEqual(env.audio_url_policy.max_workers, 4)
         described = "；".join(env.describe())
         self.assertIn("AUDIO_URL 白名单=", described)
         self.assertIn("允许私网IP=false", described)
+        self.assertIn("DNS缓存TTL=60.0s", described)
+        self.assertIn("并发=4", described)
 
     def test_audio_url_policy_is_configurable_and_validated_at_startup(self):
         env = self._load(
@@ -114,6 +122,8 @@ class EnvConfigTests(unittest.TestCase):
             AUDIO_URL_TIMEOUT_SECONDS="15",
             AUDIO_URL_TOTAL_TIMEOUT_SECONDS="120",
             AUDIO_URL_MAX_BYTES="2048",
+            AUDIO_URL_DNS_CACHE_TTL_SEC="12.5",
+            AUDIO_URL_MAX_WORKERS="7",
         )
         self.assertEqual(env.audio_url_policy.allowed_origins, ("http://a.example:8080", "https://b.example"))
         self.assertTrue(env.audio_url_policy.allow_private_ips)
@@ -121,15 +131,43 @@ class EnvConfigTests(unittest.TestCase):
         self.assertEqual(env.audio_url_policy.timeout_seconds, 15)
         self.assertEqual(env.audio_url_policy.total_timeout_seconds, 120)
         self.assertEqual(env.audio_url_policy.max_bytes, 2048)
+        self.assertEqual(env.audio_url_policy.dns_cache_ttl_seconds, 12.5)
+        self.assertEqual(env.audio_url_policy.max_workers, 7)
 
         with self.assertRaises(StartupConfigError) as origin_ctx:
             self._load(AUDIO_URL_ALLOWED_ORIGINS="not-an-origin")
         self.assertIn("AUDIO_URL_ALLOWED_ORIGINS", "；".join(origin_ctx.exception.problems))
 
-        for name in ("AUDIO_URL_TIMEOUT_SECONDS", "AUDIO_URL_TOTAL_TIMEOUT_SECONDS", "AUDIO_URL_MAX_BYTES"):
+        for name in (
+            "AUDIO_URL_TIMEOUT_SECONDS",
+            "AUDIO_URL_TOTAL_TIMEOUT_SECONDS",
+            "AUDIO_URL_MAX_BYTES",
+            "AUDIO_URL_MAX_WORKERS",
+        ):
             with self.assertRaises(StartupConfigError) as ctx:
                 self._load(**{name: "0"})
             self.assertIn(name, "；".join(ctx.exception.problems))
+
+    def test_audio_url_dns_cache_ttl_is_validated_at_startup(self):
+        env = self._load(AUDIO_URL_DNS_CACHE_TTL_SEC="0")
+        self.assertEqual(env.audio_url_policy.dns_cache_ttl_seconds, 0.0)
+        env = self._load(AUDIO_URL_DNS_CACHE_TTL_SEC="  ")
+        self.assertEqual(env.audio_url_policy.dns_cache_ttl_seconds, 60.0)
+        env = self._load(AUDIO_URL_DNS_CACHE_TTL_SEC="12.5")
+        self.assertEqual(env.audio_url_policy.dns_cache_ttl_seconds, 12.5)
+
+        for bad in ("-1", "-0.1", "abc", "nan", "NaN", "inf", "-inf"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(StartupConfigError) as ctx:
+                    self._load(AUDIO_URL_DNS_CACHE_TTL_SEC=bad)
+                self.assertIn("AUDIO_URL_DNS_CACHE_TTL_SEC", "；".join(ctx.exception.problems))
+
+    def test_audio_url_max_workers_must_be_positive_integer(self):
+        for bad in ("0", "-1", "abc", "1.5"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(StartupConfigError) as ctx:
+                    self._load(AUDIO_URL_MAX_WORKERS=bad)
+                self.assertIn("AUDIO_URL_MAX_WORKERS", "；".join(ctx.exception.problems))
 
     def test_audio_url_allow_private_ips_parses_valid_booleans_and_rejects_invalid(self):
         # Arrange & Act & Assert

@@ -157,7 +157,7 @@ def test_query_returns_success_with_the_full_verbose_json():
             "/v1/audio/async/speech?task_id=t-ok",
             files={"file": ("chapter.wav", b"RIFF0000WAVEfmt ", "audio/wav")},
             data={
-                "model": request_codec.VALID_ALIGNMENT_MODELS[0],
+                "model": request_codec.VALID_FA_ONLY_MODELS[0],
                 "prompt": "你好。",
                 "response_format": "verbose_json",
             },
@@ -176,7 +176,7 @@ def test_model_failure_is_reported_as_failed_with_a_distinguishable_error_type()
             "/v1/audio/async/speech?task_id=t-bad",
             files={"file": ("chapter.wav", b"RIFF0000WAVEfmt ", "audio/wav")},
             data={
-                "model": request_codec.VALID_ALIGNMENT_MODELS[0],
+                "model": request_codec.VALID_FA_ONLY_MODELS[0],
                 "prompt": "你好。",
                 "response_format": "verbose_json",
             },
@@ -199,7 +199,7 @@ def test_audio_defect_failure_is_recorded_with_chapter_identity_and_error_code()
             "/v1/audio/async/speech?task_id=t-defect",
             files={"file": ("merged_某书_zh-Hans_34_第34章.opus", b"OggS-fake", "audio/opus")},
             data={
-                "model": request_codec.VALID_ALIGNMENT_MODELS[0],
+                "model": request_codec.VALID_FA_ONLY_MODELS[0],
                 "prompt": "你好。",
                 "response_format": "verbose_json",
             },

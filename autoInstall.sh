@@ -21,17 +21,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export MyWorkDir="${MyWorkDir:-$SCRIPT_DIR}"
 export MODEL_ROOT_DIR="${MODEL_ROOT_DIR:-$HOME/autodl-fs/models}"
 
-# flite 存在性只在这里检查一次。提前告警，不提前退出：flite 可能由 apt 装依赖时带入。
-# 真的缺 flite 由脚本末尾安装并回验，安装不上在那里 exit。
-FLITE_PRESENT_AT_START=0
-if command -v flite >/dev/null 2>&1; then
-    FLITE_PRESENT_AT_START=1
-    echo "✅ 检测到 flite：$(command -v flite)"
-else
-    echo "⚠️ 未检测到 flite（epitran 的系统依赖）。脚本末尾会尝试用 apt 安装 flite；"
-    echo "   若当前无安装权限，脚本会在末尾失败。提前装：apt-get install -y flite"
-fi
-
 # DEVICE 决定 torch 变体。取值不合法立即退出，不回落默认值。
 DEVICE="${DEVICE:-cuda}"
 case "$DEVICE" in
@@ -63,7 +52,7 @@ else
     echo "⚠️ HF_TOKEN 未设置：匿名下载可能触发 HF 限流（公开模型可忽略）"
 fi
 
-# 百炼 Key。main.py 启动期无条件校验，缺失即拒绝启动，故这里必须拿到。
+# 百炼 Key 可选：仅 cloud_hotword 模式需要；缺失不阻止安装/启动。
 DASHSCOPE_APIKEY="${DASHSCOPE_APIKEY:-${dashscope_apikey:-}}"
 
 echo "  工作目录 : $MyWorkDir"
@@ -295,13 +284,6 @@ SERVER_PORT="${SERVER_PORT:-6008}"
 # 日志文件写在项目目录下，与 .env 同级。相对路径由 main.py 按自身目录解析。
 LOGGING_FILE_VALUE="${LOGGING_FILE:-./logs/alignServer.log}"
 
-# cloud ASR 分支（qwen-audio-3.1-asr-flash-filetrans）所需；main.py 启动期强校验，缺失即拒绝启动
-if [ -z "$DASHSCOPE_APIKEY" ]; then
-    echo "[FATAL] 缺少百炼 API Key。main.py 启动期无条件校验，缺失即拒绝启动。" >&2
-    echo "        请在运行前 export DASHSCOPE_APIKEY=sk-... 或 export dashscope_apikey=sk-..." >&2
-    exit 1
-fi
-
 echo "[*] 正在生成 .env 环境变量配置文件..."
 
 # 已存在的 .env 不覆盖：运维手工改过的 HOST / PORT / Key 必须保留。
@@ -317,7 +299,7 @@ DEVICE=$DEVICE
 ASR_MODEL_PATH=$MODEL_ROOT_DIR/Qwen/Qwen3-ASR-0.6B
 FA_MODEL_PATH=$MODEL_ROOT_DIR/Qwen/Qwen3-ForcedAligner-0.6B
 
-# 百炼 API Key（cloud ASR 分支必需，启动时校验）
+# 百炼 API Key（可选：仅 cloud_hotword 模式需要；留空不影响本地纯 FA / 纯 ASR）
 dashscope_apikey=$DASHSCOPE_APIKEY
 
 # FastAPI 服务配置
@@ -333,49 +315,6 @@ fi
 # swapoff 需要 root 权限。非 root 下失败不应中断安装。
 echo "正在尝试关闭 swap 内存交互，避免数据从内存卸载到硬盘..."
 swapoff -a || true
-
-# flite 是 epitran 的系统依赖（epitran 是 pyproject 的硬依赖），由 apt 提供。
-# 缺失时对齐模式不可用，故这里装不上就退出，不把问题留到运行时。
-#
-# 提权方式按当前身份决定，不写死 sudo：AutoDL 等 root 容器镜像不带 sudo，
-# 写死 sudo 时这些镜像必然 `sudo: command not found`。
-# 已存在的 flite 一律直接复用，不因装上的是旧版就重装：硬下限只要求命令存在。
-#
-# 注意英语按设计不可用：Ubuntu 的 flite 包只提供 t2p，不含 lex_lookup，
-# 而 epitran 的 eng-Latn 映射表依赖 lex_lookup。装了 flite 也跑不了英语。
-# 这是功能边界，不是安装问题，本脚本不修。详见 README「已知限制：epitran 的 IPA 映射表」。
-if command -v flite >/dev/null 2>&1; then
-    echo "✅ flite 已存在：$(command -v flite)"
-else
-    if [ "$FLITE_PRESENT_AT_START" -eq 1 ]; then
-        echo "⚠️ flite 在启动时存在，现在找不到了。PATH 或文件可能被改动。"
-    fi
-    echo "[*] 正在安装 flite（epitran 的系统依赖）..."
-    # 精简镜像可能连 apt-get 都没有。先查它，让失败信息停在这里，
-    # 而不是退回到要从 `apt-get: command not found` 反推。
-    if ! command -v apt-get >/dev/null 2>&1; then
-        echo "[FATAL] flite 缺失，且系统无 apt-get（非 Debian/Ubuntu 系，或精简镜像）。" >&2
-        echo "        请用本发行版的包管理器手工安装 flite 后重跑本脚本。" >&2
-        exit 1
-    fi
-    if [ "$(id -u)" -eq 0 ]; then
-        echo "    当前身份是 root，直接调用 apt-get"
-        apt-get install -y flite
-    elif command -v sudo >/dev/null 2>&1; then
-        echo "    当前身份非 root，经 sudo 调用 apt-get"
-        sudo apt-get install -y flite
-    else
-        echo "[FATAL] flite 缺失，且当前身份非 root、系统无 sudo，无法自动安装。" >&2
-        echo "        请用 root 执行：apt-get install -y flite" >&2
-        echo "        或先安装 sudo，再重跑本脚本。" >&2
-        exit 1
-    fi
-    if ! command -v flite >/dev/null 2>&1; then
-        echo "[FATAL] flite 安装后 PATH 中仍找不到。epitran 无法工作。" >&2
-        exit 1
-    fi
-    echo "✅ flite 安装完成：$(command -v flite)"
-fi
 
 echo ""
 echo "✅ 环境配置与所有模型（Qwen & VAD）全量下载完毕！"

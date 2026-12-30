@@ -9,10 +9,9 @@ from __future__ import annotations
 import re
 
 import Levenshtein
-import zhconv
 
 from fa_timestamp_validation import FaTimestampError, validate_absolute_timestamps, validate_fa_timestamps_in_chunk
-from language_maps import is_chinese_language, is_syllabic_language, is_text_character, uses_character_tokens
+from language_maps import is_syllabic_language, is_text_character, uses_character_tokens
 from runtime_observability import log_error, log_info, log_warn
 
 
@@ -20,8 +19,7 @@ def normalize_text(text: str, lang: str = "zh") -> str:
     """Normalize text without assuming that every non-Chinese language is Latin."""
     lang = (lang or "zh").lower().strip()
     if uses_character_tokens(lang):
-        text_sim = zhconv.convert(text, "zh-cn") if is_chinese_language(lang) else text
-        text_clean = "".join(char for char in text_sim if is_text_character(char))
+        text_clean = "".join(char for char in text if is_text_character(char))
     else:
         text_clean = text.lower()
         text_clean = "".join(

@@ -12,6 +12,7 @@ DEVICE 与实际 CUDA 能力矛盾这类「迟早会炸」的问题，一律在�
 分开的理由是排查时能一眼看出是哪一层坏了，且配置校验保持零重依赖、秒级返回。
 """
 
+import math
 import os
 import re
 import sys
@@ -25,7 +26,9 @@ from dotenv import load_dotenv
 from audio_url import (
     AudioUrlPolicy,
     DEFAULT_AUDIO_URL_ALLOW_PRIVATE_IPS,
+    DEFAULT_AUDIO_URL_DNS_CACHE_TTL_SECONDS,
     DEFAULT_AUDIO_URL_MAX_BYTES,
+    DEFAULT_AUDIO_URL_MAX_WORKERS,
     DEFAULT_AUDIO_URL_TIMEOUT_SECONDS,
     DEFAULT_AUDIO_URL_TOTAL_TIMEOUT_SECONDS,
     parse_allowed_origins,
@@ -81,8 +84,11 @@ class ServerEnv:
 
     def describe(self) -> list[str]:
         """启动日志用的配置回执。Key 只输出首尾片段，禁止明文落日志。"""
-        key = self.dashscope_apikey
-        masked = f"{key[:4]}…{key[-2:]}({len(key)} 位)" if len(key) > 8 else "***"
+        key = self.dashscope_apikey.strip()
+        if not key:
+            masked = "未配置（cloud_hotword 模式不可用，其余模式可用）"
+        else:
+            masked = f"{key[:4]}…{key[-2:]}({len(key)} 位)" if len(key) > 8 else "***"
         return [
             f"DEVICE={self.device}",
             f"ASR_MODEL_PATH={self.asr_model_path}",
@@ -155,6 +161,30 @@ def _parse_positive_int(name: str, raw: str, problems: list[str]) -> int | None:
     if value < 1:
         problems.append(f"{name}={value} 必须大于 0")
         return None
+    return value
+
+
+def _parse_nonnegative_float(
+    name: str,
+    raw: str,
+    default: float,
+    problems: list[str],
+) -> float:
+    """解析非负有限浮点数；空串回落默认值，非法值记录问题并回落默认值。"""
+    text = (raw or "").strip()
+    if not text:
+        return default
+    try:
+        value = float(text)
+    except ValueError:
+        problems.append(f"{name}={raw!r} 不是数字")
+        return default
+    if not math.isfinite(value):
+        problems.append(f"{name}={raw!r} 必须是有限数字")
+        return default
+    if value < 0:
+        problems.append(f"{name}={value} 不能为负数")
+        return default
     return value
 
 
@@ -330,12 +360,8 @@ def load_server_env() -> ServerEnv:
 
     if not host:
         problems.append(f"HOST 为空，请检查 {ENV_FILE_HINT}")
-    if not dashscope_apikey:
-        problems.append(
-            f"缺少百炼 API Key：请在 {ENV_FILE_HINT} 中设置 "
-            + " 或 ".join(DASHSCOPE_API_KEY_VARS)
-            + "（当前为无条件必填：不配则任何模式都起不来，即使只用本地 ASR）"
-        )
+    # 百炼 Key 不是启动必填项：纯 FA / 纯 ASR 不依赖云服务；
+    # cloud_hotword 请求在提交期检查并返回 400。
     _check_python(problems)
     _check_model_path("ASR_MODEL_PATH", asr_model_path, problems)
     _check_model_path("FA_MODEL_PATH", fa_model_path, problems)
@@ -369,6 +395,17 @@ def load_server_env() -> ServerEnv:
         _read("AUDIO_URL_MAX_BYTES", str(DEFAULT_AUDIO_URL_MAX_BYTES)),
         problems,
     )
+    audio_url_dns_cache_ttl = _parse_nonnegative_float(
+        "AUDIO_URL_DNS_CACHE_TTL_SEC",
+        os.environ.get("AUDIO_URL_DNS_CACHE_TTL_SEC", ""),
+        DEFAULT_AUDIO_URL_DNS_CACHE_TTL_SECONDS,
+        problems,
+    )
+    audio_url_max_workers = _parse_positive_int(
+        "AUDIO_URL_MAX_WORKERS",
+        _read("AUDIO_URL_MAX_WORKERS", str(DEFAULT_AUDIO_URL_MAX_WORKERS)),
+        problems,
+    )
     audio_url_policy = AudioUrlPolicy(
         allowed_origins=audio_url_origins,
         timeout_seconds=(
@@ -385,6 +422,12 @@ def load_server_env() -> ServerEnv:
             DEFAULT_AUDIO_URL_MAX_BYTES if audio_url_max_bytes is None else audio_url_max_bytes
         ),
         allow_private_ips=audio_url_allow_private_ips,
+        dns_cache_ttl_seconds=audio_url_dns_cache_ttl,
+        max_workers=(
+            DEFAULT_AUDIO_URL_MAX_WORKERS
+            if audio_url_max_workers is None
+            else audio_url_max_workers
+        ),
     )
 
     if problems:

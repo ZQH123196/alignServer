@@ -2,10 +2,10 @@
 
 长音频强制对齐服务。给定音频与参考文本，输出逐句时间戳。
 
-- **对齐模式**（`Qwen/Qwen3-ASR-0.6B + Qwen/Qwen3-ForcedAligner-0.6B`）：先用 ASR 定位文本边界，再用 FA 出时间戳。
 - **仅对齐**（`Qwen/Qwen3-ForcedAligner-0.6B`）：纯透传。整段音频与整章文本各一份，原样交给 FA，不跑 VAD、不推文本边界，也不做文本清洗（保留 `\n` 与原始空白，只校验输入非纯空）。音频超过 400s 时返回 400，不切块降级。见下文「纯透传上限」。
 - **纯 ASR**（`Qwen/Qwen3-ASR-0.6B-hf`）：不产出时间戳。
-- **云端热词**（`qwen-audio-3.1-asr-flash-filetrans + Qwen/Qwen3-ForcedAligner-0.6B`）：走百炼 API 做 ASR，本地 FA 出时间戳，需要 `.env` 里的百炼 Key。
+- **云端热词**（`qwen-audio-3.1-asr-flash-filetrans + Qwen/Qwen3-ForcedAligner-0.6B`）：走百炼 API 做 ASR，本地 FA 出时间戳；只有该模式需要 `.env` 里的百炼 Key，未配置时启动仍成功、提交该模式返回 400。
+- 请求可用 `align_mode`（`fa_only` / `cloud_hotword`）显式指定对齐模式；缺省或空按 `model` 推断。服务还提供 `GET /v1/capabilities` 与 `POST /v1/audio/async/status/batch`。
 
 ## 环境与启动的唯一入口
 
@@ -23,11 +23,14 @@
 ### 安装
 
 ```bash
-# GPU 环境
-DASHSCOPE_APIKEY=sk-xxx ./autoInstall.sh
+# GPU 环境（DASHSCOPE_APIKEY 可选，仅云端热词模式需要）
+./autoInstall.sh
 
 # CPU 环境
-DEVICE=cpu DASHSCOPE_APIKEY=sk-xxx ./autoInstall.sh
+DEVICE=cpu ./autoInstall.sh
+
+# 需要云端热词时再带上 Key
+DASHSCOPE_APIKEY=sk-xxx ./autoInstall.sh
 ```
 
 安装脚本全流程无交互，所有选择走环境变量：
@@ -35,7 +38,7 @@ DEVICE=cpu DASHSCOPE_APIKEY=sk-xxx ./autoInstall.sh
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `DEVICE` | `cuda` | `cpu` 或 `cuda`，决定 torch 二进制变体 |
-| `DASHSCOPE_APIKEY` | 空 | **必填**。`main.py` 启动期无条件校验，缺失即拒绝启动 |
+| `DASHSCOPE_APIKEY` | 空 | 可选。仅 `cloud_hotword` 模式需要；缺失不影响启动与本地纯 FA / 纯 ASR |
 | `MODEL_ROOT_DIR` | `$HOME/autodl-fs/models` | 模型落盘根目录 |
 | `DOWNLOAD_SOURCE` | `hf` | `hf`（HuggingFace）或 `ms`（魔搭） |
 | `USE_DOMESTIC` | `y` | `y` 走清华镜像与 HF-Mirror，`n` 走官方源 |
@@ -165,6 +168,15 @@ CPU 路径还须加 `--index-strategy unsafe-best-match` 并同时传 `--index-u
 | `AUDIO_URL_TIMEOUT_SECONDS` | `60` | 拉取连接/读取超时（秒），正整数 |
 | `AUDIO_URL_TOTAL_TIMEOUT_SECONDS` | `300` | 单次下载总时长上限（秒），正整数；防慢速滴流长期占用下载线程 |
 | `AUDIO_URL_MAX_BYTES` | `33554432` | 单次拉取最大字节数，正整数 |
+| `AUDIO_URL_DNS_CACHE_TTL_SEC` | `60` | DNS 缓存 TTL（秒），非负有限浮点数；`0` 表示禁用缓存；负数、NaN/Inf 或非数字拒绝启动 |
+| `AUDIO_URL_MAX_WORKERS` | `4` | `audio_url` 下载线程池并发数，正整数 |
+
+百炼 Key 在 `.env` 中名为 `dashscope_apikey`（兼容环境变量 `DASHSCOPE_API_KEY`），属于运行期可选配置：缺失时 `GET /v1/capabilities` 的 `cloudHotwordConfigured=false`，仅 `cloud_hotword` 提交返回 400 `invalid_request_error`。
+
+## 能力自报与批量状态
+
+- `GET /v1/capabilities`：只读 JSON，返回 `service`、`commit`、`alignModes`、`dnsSingleFlightEnabled`、`dnsCacheTtlSec`、`audioUrlAllowedOriginsConfigured`、`audioUrlAllowPrivateIps`、`audioUrlMaxWorkers`、`cloudHotwordConfigured`。其中 `alignModes` 固定为 `["url", "upload"]`，分别声明服务支持 `audio_url` 拉取与 `file` 上传两种音频来源模式（与 deploydeck 契约一致）；请求级 `align_mode` 取值仍为 `fa_only` / `cloud_hotword`。`commit` 从运行时环境（如 `ALIGN_SERVER_COMMIT` / `GIT_COMMIT` / `COMMIT_SHA`）读取，缺省返回 `"unknown"`。
+- `POST /v1/audio/async/status/batch`：请求体 `{"task_ids": [...]}`，返回 `{"results": [...]}`，顺序与请求一致，未知任务逐条按 `failed` / `result: "Task not found"` 回报；`task_ids` 非列表返回 400。
 
 ## 音频来源：file 上传与 audio_url 拉取
 
@@ -257,29 +269,6 @@ uv pip install flash-attn --no-build-isolation
 
 无预编译 wheel 时会退化成源码编译，耗时较长。安装失败**不中断**安装流程。
 
-## 已知限制：epitran 的 IPA 映射表
-
-对齐模式用 epitran 把原文转成 IPA，再做音标寻路。各语言的映射表实际可用性不一致。
-
-`config.toml` 为 `Qwen/Qwen3-ASR-0.6B + Qwen/Qwen3-ForcedAligner-0.6B` 声明了 12 种语言。实测（2026-11-23，本机 `flite 2.2-6build3`）：
-
-| 语言 | epitran 映射表 | 状态 |
-|---|---|---|
-| 中文简/繁 | `cmn-Hans` / `cmn-Hant` | 可用 |
-| 韩语 | `kor-Hang` | 可用 |
-| 法/德/意/葡/俄/西 | 各 `Latn` / `Cyrl` | 可用 |
-| 英语 | `eng-Latn` | **不可用**，缺 `lex_lookup` |
-| 日语 | `jpn-Latn` | **不可用**，epitran 无此映射表文件 |
-
-两个不可用的成因不同：
-
-- **英语**：epitran 的英文 g2p 走 flite 的 `lex_lookup` 工具。Ubuntu 的 `flite` 包只提供 `t2p`，不含 `lex_lookup`；后者要在从源码编译 flite 时才生成。
-- **日语**：epitran 自带 maps 目录里没有 `jpn-Latn`，与 flite 无关，装任何系统包都修不好。
-
-结论：这 12 种语言里，本地对齐实际可用 10 种。英语与日语需另行处理（走云端热词分支，或换 IPA 方案）。
-
-英语这一条是**功能边界，不是安装问题**：`autoInstall.sh` 装上系统 flite 已经算成功，不要再往「装别的 flite 包」方向排查。`autoInstall.sh` 的 flite 安装块顶部有同一条注释，改安装逻辑前先读它。
-
 ## 多语言约束
 
 块级修复（`cloud_hotword.py` 的 `_decide_chunk_repairs` / `_repair_chunk_words`）与语言无关，靠下面五条约束成立。**改这两个函数之前必须先读完本节。**
@@ -287,8 +276,8 @@ uv pip install flash-attn --no-build-isolation
 1. **判据只比相对比例。** 参考语速 `R` 与坏块语速 `r` 同单位（有效 token / 秒），判据是比值 `r / R` 落在 `[CHUNK_RATE_BAND_LOW, CHUNK_RATE_BAND_HIGH]` 内。禁止改成绝对 token/秒阈值：绝对值随语言、音色、语速设置一起变，等于给每种语言配一套魔数。
 2. **参考语速来自本次请求内未判坏的块。** `R = Σ(未判坏块的有效 token 数) / Σ(未判坏块的音频时长)`。一次请求 = 一个章节的一种语言，故 `R` 天然带语言与音色，不落盘、不预标定、不跨请求复用。没有未判坏的块时判 `no-good-chunk`，不做任何摊平。
 3. **修复只重摊缺陷段，权重是 token 长度。** 缺陷段 = 有效且零时长的连续 token（无词覆盖的字已由 `_rebuild_words` 按最近锚点摊过，不再动）。重摊窗口取段前锚点的 end 与段后锚点的 start，块首/块尾段才用 `start_sec` / `end_sec` 兜。健康 token 的观测时间原样保留 —— 整块推平会为 18 个字毁掉同块 62 个可信时间（2026-10-28 第 8 章）。权重 = token 字符数，每 token 至少 `CHUNK_TOKEN_MIN_SPAN_SEC`。
-4. **标点不占时间。** 标点继承前一个有效 token 的 end（块首标点继承块起点）。「有效」用 Unicode 类别判定，不靠 ASCII 白名单：任何脚本的字母与数字都算，符号、标点、空白都不算。
-5. **token 切分只有一处。** `_tokenize_reference` 是唯一实现，rebuild、trim、块诊断、修复四处共用。中文逐字符，其他语言 `\w+|[^\w]`（单词 + 单个标点）。这套切法与客户端 `repairWordTimestamps` 同构，**改一侧必须同批改另一侧**。
+4. **标点不占时间。** 标点继承前一个有效 token 的 end（块首标点继承块起点）。「有效」对应 FA 是否产出词：CJK 逐字与 `clean_token` 保留的字母/数字/ASCII 撇号有效，符号、标点、空白不算。
+5. **token 切分只有一处。** `_tokenize_reference` 复用 `fa_word_rebuild.iter_space_lang_pieces`，与 FA 的 `tokenize_space_lang` 逐项对齐：CJK 逐字、空白分词语言按 FA 词法（缩略词/连字符/数字串保持一个词），显示 token 拼接严格等于原文。rebuild、trim、块诊断、修复四处共用。
 
 判坏与修复的常量都在 `cloud_hotword.py` 顶部：`MAX_REPAIRED_CHUNKS_PER_REQUEST`（每请求可修复的块数上限）、`CHUNK_RATE_BAND_LOW/HIGH`（语速比值容差带）、`CHUNK_ZERO_RUN_MIN`（零时长有效 token 的连续段下限）、`CHUNK_UNCOVERED_MIN_CHARS`（单块无词覆盖有效字数的下限）、`CHUNK_COVERAGE_TOLERANCE_SEC`（词流对块窗口的覆盖率容差）、`CHUNK_TOKEN_MIN_SPAN_SEC`（重摊后单个 token 的最小跨度）、`CHUNK_ANCHOR_SEARCH_CHARS`（词锚定前跳上限）。阈值只比相对量，禁止改成绝对 token/秒。
 
@@ -296,7 +285,7 @@ uv pip install flash-attn --no-build-isolation
 
 ### 词锚定（`_rebuild_words`）
 
-rebuild **不按序号配对**。FA 的输出单位是词，不是字：一串阿拉伯数字在 FA 词表里是一个词（`1500` 一段），参考文本却按字切成四份。按序号硬贴时，该词之后每个 token 都错位一个词，块尾若干 token 拿不到词、落成零时长。
+rebuild **不按序号配对**。FA 的输出单位是词，不是字：一串阿拉伯数字在 FA 词表里是一个词（`1500` 一段），旧实现却按字切成四份。按序号硬贴时，该词之后每个 token 都错位一个词，块尾若干 token 拿不到词、落成零时长。
 
 规则：
 
@@ -311,8 +300,6 @@ rebuild **不按序号配对**。FA 的输出单位是词，不是字：一串�
 **无词覆盖不等于音频缺字。** 2026-10-28 第 8 章：同一章两次对齐，云端 ASR 覆盖率 98.6% / 98.4%（音频确实念了面板行），而 FA 在该块只给出 68 个词 / 118 字，三块分别有 18、5、15 字没有对上词。差额来自 FA 侧。阈值因此从 5 提到 `CHUNK_UNCOVERED_MIN_CHARS = 10`，与零时长判据的 `CHUNK_ZERO_RUN_MIN = 5` 拆成两个常量。
 
 块被判坏时另打一行 `[块词序]`：FA 词文本、未对位词文本、块原文。判「FA 丢词」还是「锚定拒绝」只看这一行 —— 词表里没有该段的词是模型侧丢词；词在表里却未对位是 `_locate_word` 的边界判定拒绝。
-
-**本地分支未适用词锚定**：`pipeline.py` 的 `_rebuild_words_from_ground_truth` 仍是「有效 token 按序号 1:1 贴 FA 词」，数字串会以完全相同的方式错位。本次只改云分支（`cloud_hotword.py`）。
 
 ## 纯透传上限
 
@@ -333,9 +320,9 @@ rebuild **不按序号配对**。FA 的输出单位是词，不是字：一串�
 
 | `type` / `error_code` | 失败形态 | 含义 | 调用方应有动作 |
 |---|---|---|---|
-| `invalid_request_error` | 提交期 400 | 请求参数问题（模型名、语言、缺 `prompt`、缺省校验） | 改请求。原样重发必然同样被拒 |
+| `invalid_request_error` | 提交期 400 | 请求参数问题（模型名、语言、`align_mode`、缺 `prompt`、缺省校验、未配置百炼 Key 的云端热词请求） | 改请求。原样重发必然同样被拒 |
 | `audio_defect` | 任务 `failed`（`error_code`） | 这份音频与参考文本不符（当前为整章有效字缺失段超过单段容差） | 作废本章产物并重生成音频，不要原样重发 |
-| `alignment_threshold_error` | 任务 `failed`（`error_code`） | 首尾块对齐失败（来自对齐模式与云端热词模式；仅对齐是纯透传，不抛此错） | 查音频与参考文本。原样重发无意义 |
+| `alignment_threshold_error` | 任务 `failed`（`error_code`） | 首尾块对齐失败（仅纯 FA 透传不抛此错） | 查音频与参考文本。原样重发无意义 |
 | `fa_timestamp_error` | 任务 `failed`（`error_code`） | FA 时间戳校验未通过 | 同上 |
 | `audio_url_error` | 任务 `failed`（`error_code`） | `audio_url` 被安全策略拒绝或下载失败（白名单、IP、重定向、超时、超字节、HTTP 非 2xx） | 查链接与白名单配置；不对同一链接盲目重试 |
 | `server_error` | 提交期 500 或任务 `failed`（`error_code`） | 服务自身故障（含 GPU OOM 耗尽） | 可重试 |
@@ -361,7 +348,7 @@ rebuild **不按序号配对**。FA 的输出单位是词，不是字：一串�
 ```
 alignServer/
 ├── main.py                    FastAPI 入口与启动期检查
-├── pipeline.py                对齐流水线（VAD → ASR → FA）
+├── pipeline.py                模型装配 + 纯 FA 门面 + 纯 ASR 流水线
 ├── cloud_hotword.py           云端热词分支
 ├── env_config.py              配置 / 依赖锁 / 硬件三层检查
 ├── async_logging.py           异步日志：入队、批量落盘、轮转
@@ -382,6 +369,10 @@ alignServer/
     ├── test_norm_contract.py           归一化契约
     ├── test_occurrence_matching.py     锚点匹配
     ├── test_term_selection.py          热词选词
+    ├── test_align_mode.py              显式 align_mode、词切分对齐与旧 IPA 退场
+    ├── test_audio_url_concurrency.py   audio_url 并发可配与单飞 DNS 截止解耦
+    ├── test_capabilities_and_batch.py  能力自报与 HTTP 批量状态
+    ├── test_cloud_hotword_io_and_key.py 云端热词 Key / IO 槽位 / 超时
     ├── test_utils.py                   工具函数
     ├── testCurl_api.sh                 端到端冒烟（需服务已起）
     ├── testCurlLocalFile.sh

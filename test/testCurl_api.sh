@@ -12,8 +12,8 @@ AUDIO_FILE="test_asr_zh.wav"
 SUBMIT_URL="http://127.0.0.1:6008/v1/audio/async/speech"
 STATUS_URL="http://127.0.0.1:6008/v1/audio/async/status"
 
-# ASR+对齐模式：先用 ASR 定位文本边界，再用 ForcedAligner 输出时间戳
-MODEL="Qwen/Qwen3-ASR-0.6B + Qwen/Qwen3-ForcedAligner-0.6B"
+# 纯对齐模式：整章文本原样交给 ForcedAligner 输出时间戳
+MODEL="Qwen/Qwen3-ForcedAligner-0.6B"
 PROMPT_TEXT="甚至出现，交易几乎停滞的情况。"
 
 # ==========================================

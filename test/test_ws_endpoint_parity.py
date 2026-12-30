@@ -26,7 +26,7 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _PEER_ENDPOINT = _PROJECT_ROOT.parent / "asyncProxyServer" / "ws_endpoint.py"
 """对岸的 WS 入口。两服务同属 `apps/supportProject/`，故与本服务目录同级。"""
 
-PINNED_SHA256 = "5c86d7894810992a43ab5650ee707b804d2e78ff26eaaf410a8c08daebbe5e66"
+PINNED_SHA256 = "79dcc3e514899b55bbe1977fceaefcf5abd0591c6ae2e8553b763132fea11d6c"
 """两份 `ws_endpoint.py` 共同的 sha256。
 
 改动网络层必须同时改两个服务，并同步改这里。只改一个服务时，本文件立刻失败。
