@@ -1,12 +1,15 @@
 """alignServer 只读可观测指标：任务摘要、进程面与 GPU 安全采样。
 
 本模块只依赖标准库，负责把 ``TaskProgressRegistry`` 与 ``alignment_metrics`` 的
-现成数据格式化成标准 Prometheus 文本。GPU 采样走可选 ``pynvml``，缺依赖、无卡或
-采样异常一律降级为零值，不向端点与业务抛异常。
+现成数据格式化成标准 Prometheus 文本。GPU 采样走 ``nvidia-ml-py`` 提供的
+``pynvml``（见 pyproject.toml），缺依赖、无卡或采样异常一律降级为零值并记录
+可诊断日志，不向端点与业务抛异常；初始化失败后会限频重试，避免一次瞬时失败
+让指标永久为 0。
 """
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import threading
@@ -155,45 +158,152 @@ def empty_task_snapshot() -> dict:
     }
 
 
+_LOGGER = logging.getLogger(__name__)
+GPU_SAMPLE_INIT_RETRY_SECONDS = 30.0
+
+
 def _import_pynvml():
     import pynvml
 
     return pynvml
 
 
-class GpuSampler:
-    """轻量 NVML 采样，惰性初始化并在任何异常下返回零值。"""
+def _emit_log(level: str, message: str) -> None:
+    """优先写入服务统一异步日志；独立使用本模块时退回标准 logging。"""
+    try:
+        import runtime_observability
 
-    def __init__(self, loader: Callable[[], object] | None = None) -> None:
+        if level == "WARN":
+            runtime_observability.log_warn(message)
+        else:
+            runtime_observability.log_info(message)
+        return
+    except Exception:
+        pass
+    try:
+        _LOGGER.log(logging.WARNING if level == "WARN" else logging.INFO, message)
+    except Exception:
+        pass
+
+
+class GpuSampler:
+    """轻量 NVML 采样，惰性初始化并在任何异常下降级为零值。
+
+    初始化失败后会按 ``retry_seconds`` 限频重试，成功时记录设备名（如
+    ``NVIDIA GeForce RTX 4080 SUPER``）；同一失败原因只记一次告警，避免抓取
+    周期刷屏。
+    """
+
+    def __init__(
+        self,
+        loader: Callable[[], object] | None = None,
+        *,
+        clock: Callable[[], float] | None = None,
+        retry_seconds: float = GPU_SAMPLE_INIT_RETRY_SECONDS,
+        warn: Callable[[str], None] | None = None,
+        info: Callable[[str], None] | None = None,
+    ) -> None:
         self._loader = loader or _import_pynvml
+        self._clock = clock or time.monotonic
+        self._retry_seconds = max(0.0, float(retry_seconds))
+        self._warn = warn or (lambda message: _emit_log("WARN", message))
+        self._info = info or (lambda message: _emit_log("INFO", message))
         self._lock = threading.Lock()
         self._attempted = False
         self._nvml = None
         self._handle = None
         self._available = False
+        self._next_retry_at = 0.0
+        self._last_issue: str | None = None
+
+    def _log_issue(self, issue: str) -> None:
+        if issue == self._last_issue:
+            return
+        self._last_issue = issue
+        try:
+            self._warn(f"[GPU 指标] {issue}")
+        except Exception:
+            pass
+
+    def _shutdown_quietly(self, module) -> None:
+        shutdown = getattr(module, "nvmlShutdown", None)
+        if callable(shutdown):
+            try:
+                shutdown()
+            except Exception:
+                pass
+
+    def _device_name_locked(self) -> str:
+        getter = getattr(self._nvml, "nvmlDeviceGetName", None)
+        if not callable(getter):
+            return "unknown"
+        try:
+            name = getter(self._handle)
+            if isinstance(name, bytes):
+                name = name.decode("utf-8", errors="replace")
+            text = str(name).strip()
+            return text or "unknown"
+        except Exception:
+            return "unknown"
+
+    def _mark_unavailable(self, now: float) -> None:
+        self._nvml = None
+        self._handle = None
+        self._available = False
+        self._next_retry_at = now + self._retry_seconds
 
     def _initialize_locked(self) -> None:
+        now = self._clock()
+        module = None
+        initialized = False
         try:
             module = self._loader()
             if module is None:
-                return
+                raise RuntimeError("pynvml loader 返回空模块")
             module.nvmlInit()
+            initialized = True
             count = int(module.nvmlDeviceGetCount())
             if count <= 0:
-                return
-            self._handle = module.nvmlDeviceGetHandleByIndex(0)
+                raise RuntimeError("NVML 未发现 GPU 设备（count=0）")
+            handle = module.nvmlDeviceGetHandleByIndex(0)
             self._nvml = module
+            self._handle = handle
             self._available = True
-        except Exception:
-            self._nvml = None
-            self._handle = None
-            self._available = False
+            self._next_retry_at = 0.0
+            recovery = self._last_issue is not None
+            self._last_issue = None
+            name = self._device_name_locked()
+            prefix = "GPU 采样已恢复" if recovery else "GPU 采样已启用"
+            try:
+                self._info(f"[GPU 指标] {prefix} | 设备={name}")
+            except Exception:
+                pass
+        except ImportError as exc:
+            if initialized and module is not None:
+                self._shutdown_quietly(module)
+            self._mark_unavailable(now)
+            missing = getattr(exc, "name", None) or "pynvml"
+            self._log_issue(
+                f"缺少 NVML 绑定依赖 {missing}（nvidia-ml-py）；"
+                "请执行 ./autoInstall.sh 或 uv sync --frozen 安装后重启"
+            )
+        except Exception as exc:
+            if initialized and module is not None:
+                self._shutdown_quietly(module)
+            self._mark_unavailable(now)
+            self._log_issue(
+                f"NVML 初始化失败（{type(exc).__name__}: {exc}）；"
+                "将限频重试，若无 GPU/驱动未加载则保持降级"
+            )
 
     def sample(self) -> tuple[float, float, float]:
         """返回 ``(utilization_ratio, memory_used_bytes, available)``，失败为零值。"""
         with self._lock:
+            now = self._clock()
             if not self._attempted:
                 self._attempted = True
+                self._initialize_locked()
+            elif not self._available and now >= self._next_retry_at:
                 self._initialize_locked()
             if not self._available or self._nvml is None or self._handle is None:
                 return 0.0, 0.0, 0.0
@@ -201,12 +311,16 @@ class GpuSampler:
                 utilization = self._nvml.nvmlDeviceGetUtilizationRates(self._handle)
                 memory = self._nvml.nvmlDeviceGetMemoryInfo(self._handle)
                 raw_util = float(getattr(utilization, "gpu", 0.0) or 0.0)
-                ratio = min(1.0, max(0.0, raw_util / 100.0))
                 used = float(getattr(memory, "used", 0.0) or 0.0)
-                if not math.isfinite(ratio) or not math.isfinite(used):
-                    return 0.0, 0.0, 0.0
+                if not math.isfinite(raw_util) or not math.isfinite(used):
+                    raise ValueError(f"NVML 指标非有限值（util={raw_util}, used={used}）")
+                ratio = min(1.0, max(0.0, raw_util / 100.0))
+                self._last_issue = None
                 return ratio, max(0.0, used), 1.0
-            except Exception:
+            except Exception as exc:
+                self._log_issue(
+                    f"NVML 采样失败（{type(exc).__name__}: {exc}）；本次降级为 0"
+                )
                 return 0.0, 0.0, 0.0
 
 

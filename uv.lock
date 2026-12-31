@@ -1104,6 +1104,7 @@ dependencies = [
     { name = "fastapi" },
     { name = "jieba" },
     { name = "levenshtein" },
+    { name = "nvidia-ml-py" },
     { name = "psutil" },
     { name = "python-dotenv" },
     { name = "python-multipart" },
@@ -1139,6 +1140,7 @@ requires-dist = [
     { name = "jieba", specifier = "==0.42.1" },
     { name = "levenshtein", specifier = "==0.27.5" },
     { name = "modelscope", marker = "extra == 'ms'", specifier = "==1.40.2" },
+    { name = "nvidia-ml-py", specifier = "==13.620.70" },
     { name = "psutil", specifier = "==7.2.2" },
     { name = "python-dotenv", specifier = "==1.2.4" },
     { name = "python-multipart", specifier = "==0.0.32" },
@@ -1691,6 +1693,15 @@ source = { registry = "https://pypi.tuna.tsinghua.edu.cn/simple" }
 wheels = [
     { url = "https://pypi.tuna.tsinghua.edu.cn/packages/46/e1/cdc1797eadf82d3a9a575a19b33fdc871a97edbec42c00b5b5e914f4aff4/nvidia_cusparselt_cu13-0.8.1-py3-none-manylinux2014_aarch64.whl", hash = "sha256:4dca476c50bf4780d46cd0bfbd82e2bc10a08e4fef7950917ce8d7578d22a23f", size = 221051344, upload-time = "2025-09-05T18:49:51.289Z" },
     { url = "https://pypi.tuna.tsinghua.edu.cn/packages/34/7d/2661f2fb3ac4302f3a246f5fc030213ac60c1fe0bce84f9783dbd831dbb7/nvidia_cusparselt_cu13-0.8.1-py3-none-manylinux2014_x86_64.whl", hash = "sha256:786ce87568c303fadb5afcc7102d454cd3040d75f6f8626f5db460d1871f4dd0", size = 170148586, upload-time = "2025-09-05T18:50:50.248Z" },
+]
+
+[[package]]
+name = "nvidia-ml-py"
+version = "13.620.70"
+source = { registry = "https://pypi.tuna.tsinghua.edu.cn/simple" }
+sdist = { url = "https://pypi.tuna.tsinghua.edu.cn/packages/de/cc/d447db1c75fef213d800a872b82249ba0e4c6b2653cc7204c283954a62ee/nvidia_ml_py-13.620.70.tar.gz", hash = "sha256:47bec673ded939be02a019da44d0fbe241af2f257679e7dbe15b569fb1547ffb", size = 57882, upload-time = "2026-12-10T15:23:08.436Z" }
+wheels = [
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/06/2d/ed933f51fb38d0a4e72e2fa148aafcb5a0158a96f115639f1693f4af782e/nvidia_ml_py-13.620.70-py3-none-any.whl", hash = "sha256:fc0f62c93a180e6b19ab3f95942aca08d6139ed4208968c95863af499605d201", size = 58480, upload-time = "2026-12-10T15:23:07.567Z" },
 ]
 
 [[package]]

@@ -43,6 +43,9 @@ dependencies = [
     # 实测 uv 一旦为 torch 声明 source，lock 会把两个变体都解析到该 index，marker 失效。
     "torch==2.14.1",
     "torchaudio==2.11.0",
+    # GPU 指标采样走 NVML（import pynvml）。缺这条依赖时 4080S 环境里
+    # align_gpu_available 恒为 0，故显式钉入锁文件，由 uv sync --frozen 安装。
+    "nvidia-ml-py==13.620.70",
 ]
 
 [project.optional-dependencies]

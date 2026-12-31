@@ -282,12 +282,21 @@ def test_gpu_sampler_degrades_safely_without_nvml_or_gpu():
     def missing_loader():
         raise ImportError("pynvml not installed")
 
-    assert observability_metrics.GpuSampler(loader=missing_loader).sample() == (0.0, 0.0, 0.0)
+    quiet = {"warn": lambda message: None, "info": lambda message: None}
+    assert observability_metrics.GpuSampler(loader=missing_loader, **quiet).sample() == (
+        0.0,
+        0.0,
+        0.0,
+    )
 
     def broken_init_loader():
         return SimpleNamespace(nvmlInit=lambda: (_ for _ in ()).throw(RuntimeError("no device")))
 
-    assert observability_metrics.GpuSampler(loader=broken_init_loader).sample() == (0.0, 0.0, 0.0)
+    assert observability_metrics.GpuSampler(loader=broken_init_loader, **quiet).sample() == (
+        0.0,
+        0.0,
+        0.0,
+    )
 
 
 def test_gpu_sampler_reads_utilization_and_memory_into_ratio_and_bytes():
@@ -299,7 +308,11 @@ def test_gpu_sampler_reads_utilization_and_memory_into_ratio_and_bytes():
         nvmlDeviceGetUtilizationRates=lambda h: SimpleNamespace(gpu=37),
         nvmlDeviceGetMemoryInfo=lambda h: SimpleNamespace(used=123456),
     )
-    sampler = observability_metrics.GpuSampler(loader=lambda: fake_nvml)
+    sampler = observability_metrics.GpuSampler(
+        loader=lambda: fake_nvml,
+        warn=lambda message: None,
+        info=lambda message: None,
+    )
     assert sampler.sample() == pytest.approx((0.37, 123456.0, 1.0))
 
     text = observability_metrics.render_prometheus(
@@ -312,6 +325,181 @@ def test_gpu_sampler_reads_utilization_and_memory_into_ratio_and_bytes():
     assert _one(samples, "align_gpu_utilization_ratio") == pytest.approx(0.37)
     assert _one(samples, "align_gpu_memory_used_bytes") == 123456
     assert _one(samples, "align_gpu_available") == 1
+
+
+def test_gpu_sampler_handles_rtx_4080_super_device_and_logs_device_name():
+    handle = object()
+    queried_indices: list[int] = []
+    events: list[str] = []
+    fake_nvml = SimpleNamespace(
+        nvmlInit=lambda: None,
+        nvmlDeviceGetCount=lambda: 1,
+        nvmlDeviceGetHandleByIndex=lambda index: queried_indices.append(index) or handle,
+        nvmlDeviceGetName=lambda h: b"NVIDIA GeForce RTX 4080 SUPER",
+        nvmlDeviceGetUtilizationRates=lambda h: SimpleNamespace(gpu=82),
+        nvmlDeviceGetMemoryInfo=lambda h: SimpleNamespace(used=8 * 1024**3),
+    )
+    sampler = observability_metrics.GpuSampler(
+        loader=lambda: fake_nvml,
+        warn=events.append,
+        info=events.append,
+    )
+
+    assert sampler.sample() == pytest.approx((0.82, float(8 * 1024**3), 1.0))
+    assert queried_indices == [0]
+    assert any("NVIDIA GeForce RTX 4080 SUPER" in event for event in events)
+    assert not any("缺少 NVML 绑定依赖" in event for event in events)
+
+
+def test_gpu_sampler_missing_pynvml_logs_dependency_hint_and_retries_after_cooldown():
+    now = [100.0]
+    attempts: list[int] = []
+    warnings: list[str] = []
+
+    def missing_loader():
+        attempts.append(1)
+        raise ModuleNotFoundError("No module named 'pynvml'", name="pynvml")
+
+    sampler = observability_metrics.GpuSampler(
+        loader=missing_loader,
+        clock=lambda: now[0],
+        retry_seconds=30.0,
+        warn=warnings.append,
+        info=lambda message: None,
+    )
+
+    assert sampler.sample() == (0.0, 0.0, 0.0)
+    assert len(attempts) == 1
+    assert len(warnings) == 1
+    assert "pynvml" in warnings[0] and "nvidia-ml-py" in warnings[0]
+    assert "autoInstall.sh" in warnings[0]
+
+    # 冷却期内不重复尝试也不刷屏。
+    assert sampler.sample() == (0.0, 0.0, 0.0)
+    assert len(attempts) == 1
+    assert len(warnings) == 1
+
+    # 超过冷却期后重试一次，同一失败原因仍不重复告警。
+    now[0] += 31.0
+    assert sampler.sample() == (0.0, 0.0, 0.0)
+    assert len(attempts) == 2
+    assert len(warnings) == 1
+
+
+def test_gpu_sampler_retries_transient_nvml_init_failure_then_recovers():
+    now = [0.0]
+    warnings: list[str] = []
+    infos: list[str] = []
+    handle = object()
+    init_calls = [0]
+
+    def nvml_init():
+        init_calls[0] += 1
+        if init_calls[0] == 1:
+            raise RuntimeError("NVML driver not loaded")
+
+    fake_nvml = SimpleNamespace(
+        nvmlInit=nvml_init,
+        nvmlDeviceGetCount=lambda: 1,
+        nvmlDeviceGetHandleByIndex=lambda index: handle,
+        nvmlDeviceGetName=lambda h: "NVIDIA GeForce RTX 4080 SUPER",
+        nvmlDeviceGetUtilizationRates=lambda h: SimpleNamespace(gpu=50),
+        nvmlDeviceGetMemoryInfo=lambda h: SimpleNamespace(used=2048),
+    )
+    sampler = observability_metrics.GpuSampler(
+        loader=lambda: fake_nvml,
+        clock=lambda: now[0],
+        retry_seconds=15.0,
+        warn=warnings.append,
+        info=infos.append,
+    )
+
+    assert sampler.sample() == (0.0, 0.0, 0.0)
+    assert len(warnings) == 1
+    assert "NVML 初始化失败" in warnings[0]
+    assert init_calls == [1]
+
+    now[0] += 16.0
+    assert sampler.sample() == pytest.approx((0.5, 2048.0, 1.0))
+    assert init_calls == [2]
+    assert len(warnings) == 1
+    assert any("GPU 采样已恢复" in message for message in infos)
+
+
+def test_gpu_sampler_shuts_down_after_partial_init_failure_and_handles_no_device():
+    shutdowns: list[int] = []
+    warnings: list[str] = []
+    fake_nvml = SimpleNamespace(
+        nvmlInit=lambda: None,
+        nvmlDeviceGetCount=lambda: 0,
+        nvmlShutdown=lambda: shutdowns.append(1),
+    )
+    sampler = observability_metrics.GpuSampler(
+        loader=lambda: fake_nvml,
+        warn=warnings.append,
+        info=lambda message: None,
+    )
+
+    assert sampler.sample() == (0.0, 0.0, 0.0)
+    assert shutdowns == [1]
+    assert len(warnings) == 1
+    assert "count=0" in warnings[0]
+
+
+def test_gpu_sampler_sample_exception_degrades_per_call_and_recovers():
+    handle = object()
+    failing = [True]
+    warnings: list[str] = []
+
+    def utilization(h):
+        if failing[0]:
+            raise RuntimeError("driver busy")
+        return SimpleNamespace(gpu=40)
+
+    fake_nvml = SimpleNamespace(
+        nvmlInit=lambda: None,
+        nvmlDeviceGetCount=lambda: 1,
+        nvmlDeviceGetHandleByIndex=lambda index: handle,
+        nvmlDeviceGetUtilizationRates=utilization,
+        nvmlDeviceGetMemoryInfo=lambda h: SimpleNamespace(used=4096),
+    )
+    sampler = observability_metrics.GpuSampler(
+        loader=lambda: fake_nvml,
+        warn=warnings.append,
+        info=lambda message: None,
+    )
+
+    assert sampler.sample() == (0.0, 0.0, 0.0)
+    assert len(warnings) == 1
+    assert "NVML 采样失败" in warnings[0]
+
+    failing[0] = False
+    assert sampler.sample() == pytest.approx((0.4, 4096.0, 1.0))
+
+    failing[0] = True
+    assert sampler.sample() == (0.0, 0.0, 0.0)
+    assert len(warnings) == 2
+
+
+def test_gpu_sampler_rejects_non_finite_metrics_without_false_available():
+    handle = object()
+    warnings: list[str] = []
+    fake_nvml = SimpleNamespace(
+        nvmlInit=lambda: None,
+        nvmlDeviceGetCount=lambda: 1,
+        nvmlDeviceGetHandleByIndex=lambda index: handle,
+        nvmlDeviceGetUtilizationRates=lambda h: SimpleNamespace(gpu=float("nan")),
+        nvmlDeviceGetMemoryInfo=lambda h: SimpleNamespace(used=1024),
+    )
+    sampler = observability_metrics.GpuSampler(
+        loader=lambda: fake_nvml,
+        warn=warnings.append,
+        info=lambda message: None,
+    )
+
+    assert sampler.sample() == (0.0, 0.0, 0.0)
+    assert len(warnings) == 1
+    assert "NVML 采样失败" in warnings[0]
 
 
 def test_real_fallback_paths_increment_alignment_metrics_counter():
