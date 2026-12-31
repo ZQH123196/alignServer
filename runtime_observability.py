@@ -13,6 +13,7 @@ import time as _time
 from typing import Callable
 
 import async_logging
+import observability_metrics
 
 _BOOT_AT = _time.monotonic()
 _BOOT_TOTAL = 7
@@ -107,6 +108,7 @@ class TaskProgressRegistry:
     ) -> None:
         self._lock = threading.Lock()
         self._tasks: dict[str, dict] = {}
+        self._metrics = observability_metrics.TaskMetricsTracker()
         self._is_frozen_provider = is_frozen_provider or (lambda: False)
         self._capacity_provider = capacity_provider or (lambda: 0)
 
@@ -171,7 +173,50 @@ class TaskProgressRegistry:
 
     def unregister(self, req_id: str) -> None:
         with self._lock:
-            self._tasks.pop(req_id, None)
+            info = self._tasks.pop(req_id, None)
+        if info is None:
+            return
+        status = info.get("status")
+        if status not in (_STATUS_DONE, _STATUS_FAILED):
+            return
+        now = _time.time()
+        enqueued_at = info.get("enqueue_at") or now
+        started_at = info.get("start_at")
+        if started_at is None:
+            queue_seconds = max(0.0, now - enqueued_at)
+            compute_seconds = None
+        else:
+            queue_seconds = max(0.0, started_at - enqueued_at)
+            compute_seconds = max(0.0, now - started_at)
+        self._metrics.record_terminal(
+            op=observability_metrics.mode_to_op(info.get("mode") or ""),
+            status=status,
+            queue_seconds=queue_seconds,
+            compute_seconds=compute_seconds,
+        )
+
+    def metrics_snapshot(self) -> dict:
+        """只读指标快照：当前等待/运行计数与累计终态、耗时、请求计数。"""
+        with self._lock:
+            items = [dict(info) for info in self._tasks.values()]
+        waiting = 0
+        running = 0
+        inflight_by_op: dict[str, int] = {}
+        for info in items:
+            status = info.get("status")
+            if status not in (_STATUS_WAITING, _STATUS_RUNNING):
+                continue
+            op = observability_metrics.mode_to_op(info.get("mode") or "")
+            if status == _STATUS_WAITING:
+                waiting += 1
+            else:
+                running += 1
+                inflight_by_op[op] = inflight_by_op.get(op, 0) + 1
+        snapshot = self._metrics.snapshot()
+        snapshot["waiting"] = waiting
+        snapshot["running"] = running
+        snapshot["inflight_by_op"] = inflight_by_op
+        return snapshot
 
     def count_earlier_requests(self, req_id: str) -> int:
         """比本请求更早入队、且仍在运行或等待的请求数。
@@ -268,9 +313,10 @@ class TaskProgressRegistry:
         )
 
     def reset(self) -> None:
-        """清空台账；供测试隔离使用。"""
+        """清空台账与指标累计；供测试隔离使用。"""
         with self._lock:
             self._tasks.clear()
+        self._metrics.reset()
 
 
 TASK_REGISTRY = TaskProgressRegistry()

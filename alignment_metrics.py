@@ -7,12 +7,55 @@ pipeline 与纯 FA 运行器共用同一份归一化、FA 健康度评分、字�
 from __future__ import annotations
 
 import re
+import threading
 
 import Levenshtein
 
 from fa_timestamp_validation import FaTimestampError, validate_absolute_timestamps, validate_fa_timestamps_in_chunk
 from language_maps import is_syllabic_language, is_text_character, uses_character_tokens
 from runtime_observability import log_error, log_info, log_warn
+
+FALLBACK_REASON_WORD_FA_EXHAUSTED = "word_fa_exhausted"
+FALLBACK_REASON_WORD_UNCOVERED = "word_uncovered"
+FALLBACK_REASON_CHUNK_NO_ANCHOR = "chunk_no_anchor"
+FALLBACK_REASON_CHUNK_SINGLE_ANCHOR = "chunk_single_anchor"
+FALLBACK_REASON_CHUNK_REPAIR = "chunk_repair"
+
+_KNOWN_FALLBACK_REASONS = (
+    FALLBACK_REASON_WORD_FA_EXHAUSTED,
+    FALLBACK_REASON_WORD_UNCOVERED,
+    FALLBACK_REASON_CHUNK_NO_ANCHOR,
+    FALLBACK_REASON_CHUNK_SINGLE_ANCHOR,
+    FALLBACK_REASON_CHUNK_REPAIR,
+)
+_FALLBACK_LOCK = threading.Lock()
+_FALLBACK_TOTALS = {reason: 0 for reason in _KNOWN_FALLBACK_REASONS}
+
+
+def record_fallback(reason: str, amount: int = 1) -> None:
+    """登记词级或分块回退次数，供只读 /metrics 导出。"""
+    key = str(reason or "").strip()
+    if not key:
+        return
+    try:
+        increment = int(amount)
+    except (TypeError, ValueError):
+        return
+    if increment <= 0:
+        return
+    with _FALLBACK_LOCK:
+        _FALLBACK_TOTALS[key] = _FALLBACK_TOTALS.get(key, 0) + increment
+
+
+def fallback_counts() -> dict[str, int]:
+    with _FALLBACK_LOCK:
+        return dict(_FALLBACK_TOTALS)
+
+
+def reset_fallback_counts() -> None:
+    with _FALLBACK_LOCK:
+        _FALLBACK_TOTALS.clear()
+        _FALLBACK_TOTALS.update({reason: 0 for reason in _KNOWN_FALLBACK_REASONS})
 
 
 def normalize_text(text: str, lang: str = "zh") -> str:

@@ -25,6 +25,13 @@ from occurrence_matching import (
 )
 from term_selection import select_hotword_terms
 from align_errors import AudioDefectError
+from alignment_metrics import (
+    FALLBACK_REASON_CHUNK_NO_ANCHOR,
+    FALLBACK_REASON_CHUNK_REPAIR,
+    FALLBACK_REASON_CHUNK_SINGLE_ANCHOR,
+    FALLBACK_REASON_WORD_UNCOVERED,
+    record_fallback,
+)
 from audio_loader import load_mono_16k
 from cloud_language import LANGUAGE_ALIASES, SUPPORTED_LANGUAGES, resolve_language
 from fa_word_rebuild import _is_kept_char, iter_space_lang_pieces
@@ -920,6 +927,11 @@ class CloudHotwordAlignPipeline:
         if len(anchors) < 2:
             fallback_anchor = anchors[0] if anchors else None
             reason = "没有热词锚点" if fallback_anchor is None else "只有 1 个热词锚点"
+            record_fallback(
+                FALLBACK_REASON_CHUNK_NO_ANCHOR
+                if fallback_anchor is None
+                else FALLBACK_REASON_CHUNK_SINGLE_ANCHOR
+            )
             offset_lookup = build_reference_offset_lookup(
                 reference_norm, asr_norm, char_to_word, words
             )
@@ -1527,6 +1539,9 @@ class CloudHotwordAlignPipeline:
             req_id=req_id,
         )
 
+        if repaired:
+            record_fallback(FALLBACK_REASON_CHUNK_REPAIR, len(repaired))
+
         if not candidates:
             return None, repaired
 
@@ -1802,6 +1817,8 @@ class CloudHotwordAlignPipeline:
             rebuilt.append({"text": tok, "start": start, "end": end})
             prev_end = end
 
+        if uncovered:
+            record_fallback(FALLBACK_REASON_WORD_UNCOVERED)
         stats = {
             "uncovered": uncovered,
             "located_words": located,

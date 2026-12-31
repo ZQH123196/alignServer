@@ -27,6 +27,10 @@ clean_token 剔除的符号都按原样输出），使输出 token 拼接严格�
 
 import unicodedata
 
+from alignment_metrics import (
+    FALLBACK_REASON_WORD_FA_EXHAUSTED,
+    record_fallback,
+)
 from language_maps import is_chinese_language, is_text_character as _is_text_character, uses_character_tokens
 
 
@@ -149,6 +153,7 @@ def rebuild_words_from_ground_truth(ground_truth, fa_words, lang="zh"):
     rebuilt = []
     fa_idx = 0
     prev_end = 0.0
+    exhausted = 0
     for display_text, fa_text in pieces:
         if fa_text is not None and fa_idx < len(fa_words):
             word = fa_words[fa_idx]
@@ -157,7 +162,11 @@ def rebuild_words_from_ground_truth(ground_truth, fa_words, lang="zh"):
             end = word.end_time
             prev_end = end
         else:
+            if fa_text is not None:
+                exhausted += 1
             start = prev_end
             end = prev_end
         rebuilt.append({"text": display_text, "start": start, "end": end})
+    if exhausted:
+        record_fallback(FALLBACK_REASON_WORD_FA_EXHAUSTED)
     return rebuilt

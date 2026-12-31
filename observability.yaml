@@ -1,0 +1,58 @@
+schemaVersion: 1
+project: alignServer
+ownerBot: trans_app 负责人
+description: 强制对齐引擎（云端热词 / 纯 ForcedAligner / 纯 ASR 三种模式）
+
+scrape:
+  - service: alignServer
+    url: http://127.0.0.1:6008/metrics
+    interval: 10s
+    optional: true
+
+logs:
+  - source: align-server
+    path: ./logs/alignServer.log
+    format: text_or_jsonl
+  - source: align-server-stdout
+    path: ~/.pm2/logs/alignServer-out.log
+    format: text_or_jsonl
+  - source: align-server-stderr
+    path: ~/.pm2/logs/alignServer-error.log
+    format: text_or_jsonl
+
+keyMetrics:
+  - name: align_tasks_waiting
+    label: 等待队列长度
+  - name: align_tasks_running
+    label: 运行中对齐任务数
+  - name: align_tasks_total
+    label: 累计结束任务数（按终态）
+  - name: align_task_duration_seconds
+    label: 排队与计算耗时
+  - name: align_fallback_total
+    label: 词级/分块回退累计
+  - name: align_gpu_utilization_ratio
+    label: GPU 利用率
+  - name: align_gpu_memory_used_bytes
+    label: GPU 显存占用
+  - name: process_resident_memory_bytes
+    label: 进程常驻内存
+  - name: service_requests_total
+    label: 请求/任务累计（按操作与结果）
+
+alerts:
+  - id: align_queue_backlog
+    severity: warning
+    for: 3m
+    expr: 'max(align_tasks_waiting) > 0 and max(align_task_duration_seconds{phase="queue",quantile="0.9"}) > 300'
+    summary: '对齐任务持续排队且排队耗时分位超过 300 秒，疑似计算槽位不足或任务卡住'
+  - id: align_failure_rate_high
+    severity: critical
+    for: 5m
+    expr: 'sum(rate(service_requests_total{status="failed"}[5m])) / clamp_min(sum(rate(service_requests_total[5m])), 1e-9) > 0.05 and sum(increase(service_requests_total[5m])) >= 1'
+    summary: '对齐任务失败率持续高于 5%，需立即排查音频缺陷或模型异常'
+  - id: align_gpu_idle
+    severity: warning
+    for: 3m
+    expr: 'max(align_gpu_available) == 1 and sum(align_tasks_running) > 0 and max(align_gpu_utilization_ratio) < 0.20'
+    summary: '存在运行中的对齐任务但 GPU 利用率持续低于 20%，疑似 GPU 空转'

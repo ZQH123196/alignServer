@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import socket
 import time as _time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -19,11 +20,13 @@ from pathlib import Path
 import jieba
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
+import alignment_metrics
 import audio_url
 import async_logging
 import executor
+import observability_metrics
 import runtime_observability
 import task_store
 import ws_endpoint
@@ -79,6 +82,17 @@ def _resolve_build_commit() -> str:
         if value:
             return value
     return "unknown"
+
+
+def _metrics_common_labels(env) -> dict:
+    """统一公共标签：项目、服务与实例。实例名缺省取主机名。"""
+    instance = (os.environ.get("ALIGN_SERVER_INSTANCE") or "").strip()
+    if not instance:
+        try:
+            instance = socket.gethostname() or "local"
+        except Exception:
+            instance = "local"
+    return {"project": "alignServer", "service": "alignServer", "instance": instance}
 
 
 def _default_pipeline_factory(config):
@@ -538,6 +552,23 @@ def create_app(
     def check_alignment_status(task_id: str):
         """查询端点：按任务号返回状态与结果。"""
         return runtime.tasks.query(task_id).as_mapping()
+
+    @app.get("/metrics")
+    def metrics():
+        """只读 Prometheus 文本指标；采集异常时降级为 200，不拖累业务。"""
+        try:
+            text = observability_metrics.collect_prometheus(
+                registry=runtime.registry,
+                fallback_provider=alignment_metrics.fallback_counts,
+                labels=_metrics_common_labels(runtime.env),
+            )
+        except Exception:
+            text = observability_metrics.render_degraded_metrics()
+        return Response(
+            content=text,
+            media_type="text/plain; version=0.0.4; charset=utf-8",
+            headers={"Cache-Control": "no-store"},
+        )
 
     return app
 
